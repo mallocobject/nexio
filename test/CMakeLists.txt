@@ -19,3 +19,16 @@ target_link_libraries(expected_await_test PRIVATE vexio::vexio)
 
 add_executable(logger_test logger_test.cpp)
 target_link_libraries(logger_test PRIVATE vexio::vexio Threads::Threads)
+
+add_executable(tcp_test tcp_test.cpp)
+target_link_libraries(tcp_test PRIVATE vexio::vexio)
+
+add_executable(buffer_test buffer_test.cpp)
+target_link_libraries(buffer_test PRIVATE vexio::vexio)
+
+add_executable(stream_test stream_test.cpp)
+target_link_libraries(stream_test PRIVATE vexio::vexio)
+
+add_executable(stream_write_bench stream_write_bench.cpp)
+target_link_libraries(stream_write_bench PRIVATE vexio::vexio)
+target_link_options(stream_write_bench PRIVATE "LINKER:--wrap=epoll_wait")
