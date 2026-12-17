@@ -2,19 +2,18 @@
 
 #include "vexio/async/expected.hpp"
 #include "vexio/util/endian.hpp"
+#include "vexio/util/logger.hpp"
 #include "vexio/util/noncopyable.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cassert>
 #include <cerrno>
 #include <concepts>
 #include <cstddef>
 #include <optional>
 #include <ranges>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/types.h>
@@ -66,12 +65,13 @@ class Buffer : noncopyable {
     // ------------------------------ 容量查询 ------------------------------
 
     [[nodiscard]] std::size_t readable_bytes() const noexcept {
-        assert(wptr_ >= rptr_);
+        VEXIO_ASSERT(wptr_ >= rptr_, "Buffer read offset exceeds write offset");
         return wptr_ - rptr_;
     }
 
     [[nodiscard]] std::size_t writable_bytes() const noexcept {
-        assert(data_.size() >= wptr_);
+        VEXIO_ASSERT(data_.size() >= wptr_,
+                     "Buffer write offset exceeds capacity");
         return data_.size() - wptr_;
     }
 
@@ -104,7 +104,8 @@ class Buffer : noncopyable {
     // -------------------------------- 取出 --------------------------------
 
     void retrieve(std::size_t len) noexcept {
-        assert(len <= readable_bytes());
+        VEXIO_ASSERT(len <= readable_bytes(),
+                     "Buffer::retrieve: not enough readable data");
         if (len < readable_bytes()) {
             rptr_ += len;
         } else {
@@ -113,7 +114,8 @@ class Buffer : noncopyable {
     }
 
     [[nodiscard]] std::string retrieve_string(std::size_t len) {
-        assert(len <= readable_bytes());
+        VEXIO_ASSERT(len <= readable_bytes(),
+                     "Buffer::retrieve_string: not enough readable data");
         std::string result(peek(), len);
         retrieve(len);
         return result;
@@ -137,10 +139,9 @@ class Buffer : noncopyable {
     }
 
     void prepend(std::span<const std::byte> data) {
-        if (data.size() > prependable_bytes()) [[unlikely]] {
-            throw std::out_of_range{"Buffer::prepend: not enough prependable "
-                                    "space"};
-        }
+        VEXIO_ASSERT(data.size() <= prependable_bytes(),
+                     "Buffer::prepend: not enough prependable space");
+
         rptr_ -= data.size();
         std::ranges::copy(data,
                           data_.begin() + static_cast<std::ptrdiff_t>(rptr_));
@@ -189,10 +190,9 @@ class Buffer : noncopyable {
 
     template <std::integral T>
         requires(!std::same_as<T, bool>)
-    [[nodiscard]] T peek_integer() const {
+    [[nodiscard]] Expected<T> peek_integer() const noexcept {
         if (readable_bytes() < sizeof(T)) [[unlikely]] {
-            throw std::out_of_range{"Buffer::peek_integer: not enough readable "
-                                    "data"};
+            return Unexpected{make_error_code(Error::InsufficientData)};
         }
         std::array<std::byte, sizeof(T)> raw{};
         std::ranges::copy(readable().first(sizeof(T)), raw.begin());
@@ -201,10 +201,12 @@ class Buffer : noncopyable {
 
     template <std::integral T>
         requires(!std::same_as<T, bool>)
-    T retrieve_integer() {
-        const T v = peek_integer<T>();
-        retrieve(sizeof(T));
-        return v;
+    [[nodiscard]] Expected<T> retrieve_integer() noexcept {
+        auto result = peek_integer<T>();
+        if (result) {
+            retrieve(sizeof(T));
+        }
+        return result;
     }
 
     // ------------------------------- 查找 --------------------------------

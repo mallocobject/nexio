@@ -38,7 +38,7 @@ struct FrameGuard {
     bool *destroyed_;
 };
 
-vexio::Task<vexio::Expected<std::unique_ptr<int>>>
+vexio::Task<std::unique_ptr<int>>
 immediate(int value, bool &started, FrameGuard) {
     started = true;
     co_return std::make_unique<int>(value);
@@ -100,7 +100,7 @@ vexio::Task<vexio::Expected<int>> return_error() {
     co_return vexio::Unexpected{vexio::make_error_code(vexio::Error::Timeout)};
 }
 
-vexio::Task<vexio::Expected<int>> throw_error() {
+vexio::Task<int> throw_error() {
     throw std::runtime_error("winner exception");
     co_return 0;
 }
@@ -116,14 +116,15 @@ vexio::Task<> test_winner_failure() {
 
     destroyed = false;
     try {
-        (void)co_await vexio::when_any(throw_error(),
-                                       delay(1h, FrameGuard{destroyed}));
-    } catch (const std::runtime_error &error) {
-        check(std::string_view(error.what()) == "winner exception" && destroyed,
-              "winning exception was not propagated after cleanup");
+        // Start the timer first so the winner must cancel a suspended branch.
+        (void)co_await vexio::when_any(delay(1h, FrameGuard{destroyed}),
+                                       throw_error());
+    } catch (const std::runtime_error &e) {
+        check(destroyed && std::string_view(e.what()) == "winner exception",
+              "winning exception did not reach the caller after cleanup");
         co_return;
     }
-    throw std::runtime_error("winning exception did not propagate");
+    throw std::runtime_error("winning exception was not rethrown");
 }
 
 vexio::Task<> test_partial_submission() {
@@ -151,12 +152,10 @@ vexio::Task<> test_await_empty_task() {
               result.error() == vexio::make_error_code(vexio::Error::EmptyTask),
           "awaiting an empty fallible task did not return its error");
 
-    try {
-        co_await vexio::Task<>{};
-    } catch (const std::logic_error &) {
-        co_return;
-    }
-    throw std::runtime_error("awaiting an empty Task<> did not throw");
+    const auto empty = co_await vexio::Task<>{};
+    check(!empty &&
+              empty.error() == vexio::make_error_code(vexio::Error::EmptyTask),
+          "awaiting an empty Task<> did not return EmptyTask");
 }
 
 vexio::Task<> observe_parent_stop() {
@@ -175,31 +174,40 @@ vexio::Task<> observe_parent_stop() {
 
 int main() {
     auto &loop = vexio::Loop::current();
-    const auto empty = vexio::try_spawn(loop, vexio::Task<>{});
+    const auto empty = vexio::spawn(loop, vexio::Task<>{});
     check(!empty &&
               empty.error() == vexio::make_error_code(vexio::Error::EmptyTask),
-          "try_spawn did not report an empty task");
-    const auto submitted = vexio::try_spawn(loop, test_await_empty_task());
+          "spawn did not report an empty task");
+    const auto submitted = vexio::spawn(loop, test_await_empty_task());
     check(submitted && *submitted != vexio::TaskId::null,
-          "try_spawn did not return a task ID");
-    vexio::spawn(loop, test_immediate_winner());
-    vexio::spawn(loop, test_winner_failure());
-    vexio::spawn(loop, test_partial_submission());
-    loop.run();
+          "spawn did not return a task ID");
+    check(vexio::spawn(loop, test_immediate_winner()).has_value(),
+          "spawn failed");
+    check(vexio::spawn(loop, test_winner_failure()).has_value(),
+          "spawn failed");
+    check(vexio::spawn(loop, test_partial_submission()).has_value(),
+          "spawn failed");
+    check(loop.run().has_value(), "Loop::run failed");
 
     int fds[2];
     check(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) == 0,
           "socketpair failed");
-    vexio::spawn(loop, test_timer_wins(fds[0], fds[1]));
-    loop.run();
+    check(vexio::spawn(loop, test_timer_wins(fds[0], fds[1])).has_value(),
+          "spawn failed");
+    check(loop.run().has_value(), "Loop::run failed");
     ::close(fds[0]);
     ::close(fds[1]);
 
     std::stop_source source;
-    vexio::spawn(loop, observe_parent_stop(), source.get_token());
-    loop.run_once(); // Start the parent.
-    loop.run_once(); // Submit the branches.
-    loop.run_once(); // Register the timers.
+    check(vexio::spawn(loop, observe_parent_stop(), source.get_token())
+              .has_value(),
+          "spawn failed");
+    check(loop.run_once().has_value(),
+          "Loop::run_once failed"); // Start the parent.
+    check(loop.run_once().has_value(),
+          "Loop::run_once failed"); // Submit the branches.
+    check(loop.run_once().has_value(),
+          "Loop::run_once failed"); // Register the timers.
     check(source.request_stop(), "could not request parent stop");
-    loop.run();
+    check(loop.run().has_value(), "Loop::run failed");
 }

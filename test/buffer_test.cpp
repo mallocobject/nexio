@@ -1,5 +1,6 @@
 #include "vexio/tcp/buffer.hpp"
 #include <cerrno>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -9,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/wait.h>
 #include <system_error>
 #include <unistd.h>
 #include <utility>
@@ -36,16 +38,6 @@ void check_layout(Buffer &buffer) {
           "span sizes disagree with buffer offsets");
 }
 
-template <typename Fn>
-void expect_out_of_range(Fn &&operation, const char *message) {
-    try {
-        std::forward<Fn>(operation)();
-    } catch (const std::out_of_range &) {
-        return;
-    }
-    throw std::runtime_error(message);
-}
-
 void test_append_prepend_retrieve() {
     Buffer buffer;
     check_layout(buffer);
@@ -58,11 +50,6 @@ void test_append_prepend_retrieve() {
     buffer.prepend("head:"sv);
     check(buffer.peek_string() == "head:a\0btail"sv,
           "append/prepend changed the bytes");
-    expect_out_of_range(
-        [&] {
-            buffer.prepend(std::string(buffer.prependable_bytes() + 1, 'x'));
-        },
-        "prepend accepted more than the available prefix");
     check(buffer.retrieve_string(7) == "head:a\0"sv,
           "retrieve_string did not preserve embedded NUL");
     buffer.retrieve(0);
@@ -72,6 +59,27 @@ void test_append_prepend_retrieve() {
               buffer.prependable_bytes() == Buffer::kPrependSize,
           "draining the buffer did not restore the reserved prefix");
     check_layout(buffer);
+}
+
+void test_prepend_limit() {
+    Buffer buffer;
+    const std::string header(buffer.prependable_bytes(), 'x');
+    buffer.prepend(header);
+    check(buffer.prependable_bytes() == 0 && buffer.peek_string() == header,
+          "prepend did not use the full prefix");
+#ifndef NDEBUG
+    const auto child = ::fork();
+    check(child >= 0, "fork failed");
+    if (child == 0) {
+        std::signal(SIGTRAP, [](int signal) { ::_exit(signal); });
+        buffer.prepend("x"sv);
+        ::_exit(0);
+    }
+    int status = 0;
+    check(::waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+              WEXITSTATUS(status) == SIGTRAP,
+          "prepend did not assert on insufficient space");
+#endif
 }
 
 void test_compact_and_grow() {
@@ -145,10 +153,18 @@ void test_integers() {
               buffer.readable_bytes() == 0,
           "retrieve_integer did not round-trip the payload");
     buffer.append_integer(std::uint8_t{42});
-    expect_out_of_range([&] { (void)buffer.retrieve_integer<std::uint16_t>(); },
-                        "retrieve_integer accepted a truncated field");
-    check(buffer.retrieve_integer<std::uint8_t>() == 42,
-          "failed integer read consumed the existing byte");
+    const auto insufficient =
+        vexio::make_error_code(vexio::Error::InsufficientData);
+    const auto peek = buffer.peek_integer<std::uint16_t>();
+    check(!peek && peek.error() == insufficient && buffer.readable_bytes() == 1,
+          "peek_integer did not preserve a truncated field");
+    const auto read = buffer.retrieve_integer<std::uint16_t>();
+    check(!read && read.error() == insufficient && buffer.readable_bytes() == 1,
+          "retrieve_integer did not preserve a truncated field");
+    buffer.append_integer(std::uint8_t{1});
+    check(buffer.retrieve_integer<std::uint16_t>() == 0x2a01 &&
+              buffer.readable_bytes() == 0,
+          "could not retry after receiving the missing byte");
     check_layout(buffer);
 }
 
@@ -311,6 +327,7 @@ int main() {
         void (*run)();
     } cases[]{
         {"append, prepend, retrieve", test_append_prepend_retrieve},
+        {"prepend limit", test_prepend_limit},
         {"compaction and growth", test_compact_and_grow},
         {"shrink", test_shrink},
         {"network-order integers", test_integers},

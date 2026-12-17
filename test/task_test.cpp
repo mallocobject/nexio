@@ -37,13 +37,13 @@ inline const std::error_category &error_category() {
     return instance;
 }
 
-vexio::Task<vexio::Expected<int>> task3() {
+vexio::Task<int> task3() {
     // co_return std::unexpected{
     //     std::error_code{static_cast<int>(Error::Empty), error_category()}};
     co_return 42;
 }
 
-vexio::Task<vexio::Expected<int>> task2() {
+vexio::Task<int> task2() {
     auto result = co_await task3();
     if (!result) {
         co_return vexio::Unexpected{result.error()};
@@ -92,8 +92,8 @@ vexio::Task<> sleep_task2() {
 vexio::Task<> sleep_task1() {
     LOG_INFO("sleep_task1 begin");
     auto begin = std::chrono::high_resolution_clock::now();
-    co_await sleep_task2();
-    co_await sleep_task3();
+    co_awaits sleep_task2();
+    co_awaits sleep_task3();
     auto end = std::chrono::high_resolution_clock::now();
     auto delta_time =
         std::chrono::duration_cast<std::chrono::milliseconds>(end - begin);
@@ -102,6 +102,12 @@ vexio::Task<> sleep_task1() {
 
 int main() {
     auto &loop = vexio::Loop::current();
-    vexio::spawn(loop, sleep_task1());
-    loop.run();
+    if (auto submitted = vexio::spawn(loop, sleep_task1()); !submitted) {
+        LOG_ERROR("spawn failed: {}", submitted.error().message());
+        return 1;
+    }
+    if (auto result = loop.run(); !result) {
+        LOG_ERROR("Loop::run failed: {}", result.error().message());
+        return 1;
+    }
 }

@@ -58,8 +58,18 @@ int main() {
     std::size_t completed = 0;
     auto &loop = vexio::Loop::current();
     try {
-        vexio::spawn(loop, write_messages(*stream, count, completed));
-        loop.run();
+        if (auto submitted =
+                vexio::spawn(loop, write_messages(*stream, count, completed));
+            !submitted) {
+            std::fprintf(
+                stderr, "spawn: %s\n", submitted.error().message().c_str());
+            return 1;
+        }
+        if (auto result = loop.run(); !result) {
+            std::fprintf(
+                stderr, "Loop::run: %s\n", result.error().message().c_str());
+            return 1;
+        }
     } catch (const std::exception &error) {
         std::fprintf(stderr, "benchmark failed: %s\n", error.what());
         return 1;

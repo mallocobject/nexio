@@ -91,8 +91,8 @@ template <typename T>
 Expected<T> run(Task<Expected<T>> task) {
     auto &loop = Loop::current();
     std::optional<Expected<T>> result;
-    vexio::spawn(loop, capture(std::move(task), result));
-    loop.run();
+    require(vexio::spawn(loop, capture(std::move(task), result)), "spawn");
+    require(loop.run(), "Loop::run");
     return std::move(result.value());
 }
 
@@ -108,9 +108,9 @@ Task<> cancel_if_pending(vexio::TaskId id,
 Expected<> run_with_cancellation(Task<Expected<>> task, bool &cancelled) {
     auto &loop = Loop::current();
     std::optional<Expected<>> result;
-    const auto id = vexio::spawn(loop, capture(std::move(task), result));
-    vexio::spawn(loop, cancel_if_pending(id, result, cancelled));
-    loop.run();
+    const auto id = require(vexio::spawn(loop, capture(std::move(task), result)), "spawn");
+    require(vexio::spawn(loop, cancel_if_pending(id, result, cancelled)), "spawn");
+    require(loop.run(), "Loop::run");
     return std::move(result.value());
 }
 
@@ -191,12 +191,12 @@ void test_read_wait_and_reuse() {
     auto &loop = Loop::current();
     for (const auto text : {"first"sv, "second"sv}) {
         std::optional<Expected<std::size_t>> result;
-        vexio::spawn(loop, capture(stream.read(), result));
-        loop.run_once(); // Submit Stream::read().
-        loop.run_once(); // Let it register its fd wait.
+        require(vexio::spawn(loop, capture(stream.read(), result)), "spawn");
+        require(loop.run_once(), "Loop::run_once"); // Submit Stream::read().
+        require(loop.run_once(), "Loop::run_once"); // Let it register its fd wait.
         const bool waited = !result;
         send_exact(sockets[1].get(), text);
-        loop.run();
+        require(loop.run(), "Loop::run");
         check(waited, "read finished before the peer provided data");
         check(require(std::move(result.value()), "read after wait") ==
                       text.size() &&
@@ -264,9 +264,9 @@ void test_large_write(bool vectored) {
     std::optional<Expected<>> result;
     auto &loop = Loop::current();
     auto task = vectored ? stream.write_many(parts) : stream.write(expected);
-    vexio::spawn(loop, capture(std::move(task), result));
-    vexio::spawn(loop, drain_exact(sockets[1].get(), output));
-    loop.run();
+    require(vexio::spawn(loop, capture(std::move(task), result)), "spawn");
+    require(vexio::spawn(loop, drain_exact(sockets[1].get(), output)), "spawn");
+    require(loop.run(), "Loop::run");
     require(std::move(result.value()), "write with backpressure");
     check(output == expected && stream.write_buf.readable_bytes() == 0,
           "backpressure changed or lost data");
@@ -337,9 +337,9 @@ void test_half_close_flushes_pending_data() {
     std::string output(expected.size(), '\0');
     std::optional<Expected<>> result;
     auto &loop = Loop::current();
-    vexio::spawn(loop, capture(stream.shutdown(), result));
-    vexio::spawn(loop, drain_exact(sockets[1].get(), output));
-    loop.run();
+    require(vexio::spawn(loop, capture(stream.shutdown(), result)), "spawn");
+    require(vexio::spawn(loop, drain_exact(sockets[1].get(), output)), "spawn");
+    require(loop.run(), "Loop::run");
     require(std::move(result.value()), "flush and half-close");
     check(output == expected, "peer did not receive all data before EOF");
     expect_eof(sockets[1].get());
@@ -391,8 +391,8 @@ void test_tcp_loopback() {
 
     std::string reply(5, '\0');
     auto &loop = Loop::current();
-    vexio::spawn(loop, drain_exact(client.get(), reply));
-    loop.run();
+    require(vexio::spawn(loop, drain_exact(client.get(), reply)), "spawn");
+    require(loop.run(), "Loop::run");
     check(reply == "reply", "bad TCP reply");
     wait_ready(client.get(), POLLIN);
     expect_eof(client.get());

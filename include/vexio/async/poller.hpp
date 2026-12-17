@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
-#include <stdexcept>
 #include <sys/epoll.h>
 #include <system_error>
 #include <unistd.h>
@@ -16,10 +15,10 @@
 namespace vexio::detail {
 enum class WaitId : std::uint64_t { null = 0 };
 
-inline WaitId allocate_wait_id(WaitId &next) {
+inline Expected<WaitId> allocate_wait_id(WaitId &next) {
     const auto id = next;
     if (id == WaitId::null) [[unlikely]] {
-        throw std::overflow_error("wait IDs exhausted");
+        return Unexpected{make_error_code(Error::ResourceExhausted)};
     }
     next = static_cast<WaitId>(static_cast<std::uint64_t>(id) + 1);
     return id;
@@ -36,15 +35,21 @@ struct FdRegistration {
 
 class Poller : noncopyable {
   public:
-    Poller() : epfd_(::epoll_create1(EPOLL_CLOEXEC)) {
-        if (epfd_ == -1) {
-            throw std::system_error(
-                errno, std::generic_category(), "epoll_create1");
+    [[nodiscard]] Expected<> prepare() {
+        if (epfd_ >= 0) {
+            return {};
         }
+        epfd_ = ::epoll_create1(EPOLL_CLOEXEC);
+        if (epfd_ == -1) {
+            return Unexpected{from_errno(errno)};
+        }
+        return {};
     }
 
     ~Poller() {
-        ::close(epfd_);
+        if (epfd_ >= 0) {
+            ::close(epfd_);
+        }
     }
 
     Expected<> add(const FdRegistration &event) {

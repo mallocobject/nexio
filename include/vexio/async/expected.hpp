@@ -5,15 +5,17 @@
 namespace vexio {
 enum class Error : int {
     Success = 0,
-    Timeout = 1,       // 操作超时
-    Cancelled,         // 操作被取消
-    BrokenPipe,        // 对端关闭连接
-    ConnectionReset,   // 连接重置
-    ConnectionAborted, // 连接中止
-    AlreadyStarted,    // 资源已注册或任务已启动 (EEXIST)
-    InvalidOperation,  // 无效操作 (ENOENT, EBADF, EPERM)
-    ResourceExhausted, // 系统资源耗尽 (EMFILE, ENFILE, ENOSPC)
-    EmptyTask,         // 提交的任务没有协程帧
+    Timeout = 1,           // 操作超时
+    Cancelled,             // 操作被取消
+    BrokenPipe,            // 对端关闭连接
+    ConnectionReset,       // 连接重置
+    ConnectionAborted,     // 连接中止
+    AlreadyStarted,        // 资源已注册或任务已启动 (EEXIST)
+    InvalidOperation,      // 无效操作 (ENOENT, EBADF, EPERM)
+    ResourceExhausted,     // 系统资源耗尽 (EMFILE, ENFILE, ENOSPC)
+    EmptyTask,             // 提交的任务没有协程帧
+    InsufficientData = 11, // 可读数据不足，保留原有错误码
+    InvalidAddress,        // 地址格式无效
 };
 
 inline const std::error_category &error_category() {
@@ -46,6 +48,10 @@ inline const std::error_category &error_category() {
                 return "System resource (FD/Memory/Watch) exhausted";
             case EmptyTask:
                 return "cannot start an empty task";
+            case InsufficientData:
+                return "Insufficient readable data";
+            case InvalidAddress:
+                return "Invalid address";
             default:
                 return "Unknown core error";
             }

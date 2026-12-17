@@ -1,5 +1,6 @@
 #pragma once
 
+#include "vexio/async/expected.hpp"
 #include "vexio/util/endian.hpp"
 #include <array>
 #include <bit>
@@ -80,24 +81,12 @@ class Address {
                   port) {
     }
 
-    Address(std::string_view ip, std::uint16_t port) {
-        auto parsed = parse_ipv4(ip);
-        if (!parsed) {
-            throw std::system_error(
-                std::make_error_code(std::errc::invalid_argument),
-                std::format("Address: invalid IPv4 address \"{}\"", ip));
-        }
-        addr_.sin_family = AF_INET;
-        addr_.sin_port = host2be(port);
-        addr_.sin_addr.s_addr = std::bit_cast<std::uint32_t>(*parsed);
-    }
-
-    static std::optional<Address> try_parse(std::string_view ip,
-                                            std::uint16_t port) noexcept {
+    [[nodiscard]] static Expected<Address> parse(std::string_view ip,
+                                                 std::uint16_t port) noexcept {
         if (auto parsed = parse_ipv4(ip)) {
             return Address{*parsed, port};
         }
-        return std::nullopt;
+        return Unexpected{make_error_code(Error::InvalidAddress)};
     }
 
     explicit constexpr Address(const sockaddr_in &sa) noexcept : addr_(sa) {

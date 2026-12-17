@@ -1,8 +1,8 @@
 #pragma once
 
+#include "vexio/async/expected.hpp"
 #include <atomic>
 #include <cstdint>
-#include <stdexcept>
 #include <stop_token>
 
 namespace vexio {
@@ -11,13 +11,13 @@ class Loop;
 enum class TaskId : std::uint64_t { null = 0 };
 
 namespace detail {
-inline TaskId allocate_task_id() {
+inline Expected<TaskId> allocate_task_id() {
     static constinit std::atomic<TaskId> next{TaskId{1}};
     auto id = next.load(std::memory_order_relaxed);
     for (;;) {
         // Keep the counter at null after the last ID has been issued.
         if (id == TaskId::null) [[unlikely]] {
-            throw std::overflow_error("task IDs exhausted");
+            return Unexpected{make_error_code(Error::ResourceExhausted)};
         }
         const auto following =
             static_cast<TaskId>(static_cast<std::uint64_t>(id) + 1);

@@ -66,6 +66,17 @@ struct Socket {
         return {};
     }
 
+    static Expected<> set_reuse_port(int fd, bool on = true) {
+        int optval = on ? 1 : 0;
+
+        if (::setsockopt(
+                fd, SOL_SOCKET, SO_REUSEPORT, &optval, sizeof(optval)) == -1) {
+            return Unexpected{from_errno(errno)};
+        }
+
+        return {};
+    }
+
     static Expected<> set_keep_alive(int fd, bool on = true) {
         int optval = on ? 1 : 0;
         if (::setsockopt(

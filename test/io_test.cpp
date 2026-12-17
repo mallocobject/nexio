@@ -23,20 +23,40 @@ int main() {
     char buf[128]{};
     vexio::Expected<size_t> result;
     auto &loop = vexio::Loop::current();
-    vexio::spawn(loop, reader(sv[0], buf, sizeof(buf) - 1, result));
+    if (auto submitted =
+            vexio::spawn(loop, reader(sv[0], buf, sizeof(buf) - 1, result));
+        !submitted) {
+        std::fprintf(
+            stderr, "spawn: %s\n", submitted.error().message().c_str());
+        ::close(sv[0]);
+        ::close(sv[1]);
+        return 1;
+    }
 
+    vexio::Expected<> writer_result;
     auto th = std::thread{[&]() {
         std::this_thread::sleep_for(3s);
         auto &writer_loop = vexio::Loop::current();
-        vexio::spawn(writer_loop, vexio::write(sv[1], "hello vexio!", 12));
-        writer_loop.run();
+        auto submitted =
+            vexio::spawn(writer_loop, vexio::write(sv[1], "hello vexio!", 12));
+        writer_result = submitted ? writer_loop.run()
+                                  : vexio::Unexpected{submitted.error()};
+        if (!writer_result) {
+            ::shutdown(sv[1], SHUT_WR);
+        }
     }};
 
-    loop.run();
+    auto reader_result = loop.run();
     th.join();
     ::close(sv[0]);
     ::close(sv[1]);
 
+    if (!writer_result || !reader_result) {
+        const auto &error = !writer_result ? writer_result : reader_result;
+        std::fprintf(
+            stderr, "Loop::run: %s\n", error.error().message().c_str());
+        return 1;
+    }
     if (!result) {
         std::fprintf(stderr, "read: %s\n", result.error().message().c_str());
         return 1;

@@ -2,9 +2,9 @@
 
 #include "vexio/async/poller.hpp"
 #include "vexio/async/task_context.hpp"
+#include "vexio/util/logger.hpp"
 #include "vexio/util/noncopyable.hpp"
 #include <algorithm>
-#include <cassert>
 #include <chrono>
 #include <coroutine>
 #include <cstdint>
@@ -13,9 +13,7 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <stdexcept>
 #include <stop_token>
-#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -44,7 +42,7 @@ struct CoroutineFrameDeleter {
 using CoroutineFrame = std::unique_ptr<void, CoroutineFrameDeleter>;
 
 struct TaskCompletion {
-    void (*collect)(std::coroutine_handle<>, void *);
+    Expected<> (*collect)(std::coroutine_handle<>, void *) noexcept;
     void *result{nullptr};
     TaskId parent{TaskId::null};
     void (*cancel)(void *) noexcept {nullptr};
@@ -79,7 +77,7 @@ class Loop : noncopyable {
 
         void operator()() noexcept {
             // Stop callbacks execute on the thread requesting the stop.
-            if (&Loop::current() != &loop) {
+            if (&loop != &current()) [[unlikely]] {
                 std::terminate();
             }
             loop.request_stop(id, source);
@@ -114,11 +112,48 @@ class Loop : noncopyable {
         return instance;
     }
 
-    bool cancel(TaskId id) {
-        if (this != &current()) [[unlikely]] {
-            throw std::logic_error("cancel tasks on the event loop's thread");
-        }
+    [[nodiscard]] bool is_running() const noexcept {
+        return running_;
+    }
 
+    [[nodiscard]] bool empty() const noexcept {
+        return tasks_.empty();
+    }
+
+    // Server 在启动屏障前检查 epoll，普通调用者可直接调用 run()。
+    [[nodiscard]] Expected<> prepare() {
+        if (this != &current() || running_) [[unlikely]] {
+            return Unexpected{make_error_code(Error::InvalidOperation)};
+        }
+        return poller_.prepare();
+    }
+
+    // 放弃出错后不再重试的任务。调用者仍可选择直接重试 run()。
+    void discard_pending() {
+        VEXIO_ASSERT(this == &current() && !running_,
+                     "discard tasks only on an idle loop's thread");
+        if (this != &current() || running_) {
+            return;
+        }
+        for (auto &[id, wait] : waits_) {
+            if (auto *fd =
+                    std::get_if<detail::FdRegistration>(&wait.registration)) {
+                (void)poller_.remove(*fd);
+            }
+        }
+        waits_.clear();
+        timers_.clear();
+        ready_head_ = ready_tail_ = TaskId::null;
+        tasks_.clear();
+        pending_cancellations_.clear();
+    }
+
+    bool cancel(TaskId id) {
+        VEXIO_ASSERT(this == &current(),
+                     "cancel tasks on the event loop's thread");
+        if (this != &current()) [[unlikely]] {
+            return false;
+        }
         auto task = tasks_.find(id);
         if (task == tasks_.end()) {
             return false;
@@ -127,21 +162,23 @@ class Loop : noncopyable {
         return request_stop(id, task->second.stop_source);
     }
 
-    void run() {
+    [[nodiscard]] Expected<> run() {
         do {
-            run_once();
+            if (auto result = run_once(); !result) [[unlikely]] {
+                return result;
+            }
         } while (!tasks_.empty());
+        return {};
     }
 
-    void run_once() {
-        if (this != &current()) [[unlikely]] {
-            throw std::logic_error("drive the event loop on its own thread");
-        }
-        if (running_) [[unlikely]] {
-            throw std::logic_error("the event loop is already running");
+    [[nodiscard]] Expected<> run_once() {
+        VEXIO_ASSERT(this == &current(), "drive the loop on its own thread");
+        VEXIO_ASSERT(!running_, "the event loop is already running");
+        if (auto result = prepare(); !result) [[unlikely]] {
+            return result;
         }
         if (tasks_.empty()) {
-            return;
+            return {};
         }
 
         struct ResetRunning {
@@ -171,7 +208,7 @@ class Loop : noncopyable {
 
         auto events = poller_.wait(timeout_ms);
         if (!events) [[unlikely]] {
-            throw std::system_error(events.error(), "epoll_wait");
+            return Unexpected{events.error()};
         }
         for (WaitId id : *events) {
             complete_wait(id, {});
@@ -191,22 +228,27 @@ class Loop : noncopyable {
             if (ready_head_ == TaskId::null) {
                 ready_tail_ = TaskId::null;
             }
-            run_task(id, task);
+            if (auto result = run_task(id, task); !result) [[unlikely]] {
+                return result;
+            }
             if (id == last) {
                 break;
             }
         }
+        return {};
     }
 
   private:
     Loop() = default;
 
-    TaskId submit(detail::CoroutineFrame frame,
-                  detail::TaskContext &context,
-                  std::stop_token token,
-                  detail::TaskCompletion completion) {
+    Expected<TaskId> submit(detail::CoroutineFrame frame,
+                            detail::TaskContext &context,
+                            std::stop_token token,
+                            detail::TaskCompletion completion) {
+        VEXIO_ASSERT(this == &current(),
+                     "submit tasks on the event loop's thread");
         if (this != &current()) [[unlikely]] {
-            throw std::logic_error("submit tasks on the event loop's thread");
+            return Unexpected{make_error_code(Error::InvalidOperation)};
         }
 
         // Each live task can enqueue at most one cancellation. Entries for
@@ -218,7 +260,11 @@ class Loop : noncopyable {
                 std::max(needed, capacity + capacity / 2));
         }
 
-        const TaskId id = detail::allocate_task_id();
+        const auto allocated = detail::allocate_task_id();
+        if (!allocated) [[unlikely]] {
+            return Unexpected{allocated.error()};
+        }
+        const TaskId id = *allocated;
         auto entry = tasks_.try_emplace(id, std::move(frame), completion).first;
         auto &task = entry->second;
         context = {this, id, task.stop_source.get_token()};
@@ -239,7 +285,12 @@ class Loop : noncopyable {
         }
 
         auto &task = tasks_.at(context.id);
-        const WaitId id = detail::allocate_wait_id(next_wait_id_);
+        const auto allocated = detail::allocate_wait_id(next_wait_id_);
+        if (!allocated) [[unlikely]] {
+            result = Unexpected{allocated.error()};
+            return false;
+        }
+        const WaitId id = *allocated;
         registration.wait_id_ = id;
 
         if (result = poller_.add(registration); !result) {
@@ -262,7 +313,12 @@ class Loop : noncopyable {
         }
 
         auto &task = tasks_.at(context.id);
-        const WaitId id = detail::allocate_wait_id(next_wait_id_);
+        const auto allocated = detail::allocate_wait_id(next_wait_id_);
+        if (!allocated) [[unlikely]] {
+            result = Unexpected{allocated.error()};
+            return false;
+        }
+        const WaitId id = *allocated;
         const auto now = Clock::now();
         const auto delay =
             std::clamp(duration, Duration::zero(), TimePoint::max() - now);
@@ -279,8 +335,9 @@ class Loop : noncopyable {
         if (!source.request_stop()) {
             return false;
         }
-        assert(pending_cancellations_.size() <
-               pending_cancellations_.capacity());
+        VEXIO_ASSERT(pending_cancellations_.size() <
+                         pending_cancellations_.capacity(),
+                     "missing capacity for cancellation");
         pending_cancellations_.push_back(id);
         return true;
     }
@@ -312,7 +369,8 @@ class Loop : noncopyable {
         }
 
         auto &task = tasks_.at(record.task);
-        assert(task.state == TaskState::Waiting && task.active_wait == id);
+        VEXIO_ASSERT(task.state == TaskState::Waiting && task.active_wait == id,
+                     "completing an inactive wait");
         task.active_wait = WaitId::null;
         *record.result = std::move(result);
         enqueue(record.task, task);
@@ -341,16 +399,16 @@ class Loop : noncopyable {
 
     void mark_short_circuited(TaskId id) noexcept {
         auto &task = tasks_.at(id);
-        assert(task.state == TaskState::Running &&
-               task.active_wait == WaitId::null);
+        VEXIO_ASSERT(task.state == TaskState::Running &&
+                         task.active_wait == WaitId::null,
+                     "only a running task can short circuit");
         task.state = TaskState::ShortCircuited;
     }
 
-    void run_task(TaskId id, TaskRecord &task) {
+    Expected<> run_task(TaskId id, TaskRecord &task) {
         if (!task.started && task.stop_source.stop_requested()) {
             // The promise has no result until the coroutine body has run.
-            finish_task(id, {});
-            return;
+            return finish_task(id, {});
         }
 
         task.started = true;
@@ -361,19 +419,20 @@ class Loop : noncopyable {
 
         if (!handle.done() && task.state != TaskState::ShortCircuited) {
             task.state = TaskState::Waiting;
-            return;
+            return {};
         }
 
-        finish_task(id, handle);
+        return finish_task(id, handle);
     }
 
-    void finish_task(TaskId id, std::coroutine_handle<> handle) {
+    Expected<> finish_task(TaskId id, std::coroutine_handle<> handle) {
         auto finished = tasks_.extract(id);
         auto &completed = finished.mapped();
         const auto &completion = completed.completion;
         completed.upstream_stop.reset();
+        Expected<> result;
         if (handle) {
-            completion.collect(handle, completion.result);
+            result = completion.collect(handle, completion.result);
         } else if (completion.cancel) {
             completion.cancel(completion.result);
         }
@@ -383,6 +442,7 @@ class Loop : noncopyable {
                                 ? completion.after_destroy(completion.result)
                                 : completion.parent;
         make_ready(parent);
+        return result;
     }
 
     detail::Poller poller_{};

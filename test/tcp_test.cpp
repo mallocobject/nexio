@@ -59,10 +59,11 @@ class Fd {
 void test_address() {
     const Address loopback{8080};
     const Address wildcard{0, false};
-    check(loopback == Address{"127.0.0.1", 8080}, "wrong loopback address");
-    check(wildcard == Address{"0.0.0.0", 0}, "wrong wildcard address");
+    check(Address::parse("127.0.0.1", 8080) == loopback,
+          "wrong loopback address");
+    check(Address::parse("0.0.0.0", 0) == wildcard, "wrong wildcard address");
 
-    const auto parsed = Address::try_parse("1.2.128.255", 65535);
+    const auto parsed = Address::parse("1.2.128.255", 65535);
     check(parsed.has_value(), "could not parse a valid IPv4 address");
     const auto native = parsed->to_sockaddr_in();
     in_addr expected_ip{};
@@ -86,24 +87,17 @@ void test_address() {
                                 "127.0.0.1.2",
                                 "127..0.1",
                                 "256.0.0.1",
+                                "127.0.0.256",
                                 "127.00.0.1",
                                 "+1.0.0.1",
                                 " 1.0.0.1",
                                 "127.0.0.1 ",
                                 "::1"}) {
-        if (Address::try_parse(ip, 80)) {
-            throw std::runtime_error(
-                std::format("accepted invalid IPv4 \"{}\"", ip));
-        }
+        const auto result = Address::parse(ip, 80);
+        check(!result && result.error() == vexio::make_error_code(
+                                               vexio::Error::InvalidAddress),
+              "invalid IPv4 did not return InvalidAddress");
     }
-    try {
-        (void)Address{"127.0.0.256", 80};
-    } catch (const std::system_error &error) {
-        check(error.code() == std::errc::invalid_argument,
-              "invalid address threw the wrong error");
-        return;
-    }
-    throw std::runtime_error("invalid address did not throw");
 }
 
 bool has_fd_flag(int fd, int command, int flag) {
@@ -196,7 +190,7 @@ vexio::Task<> exchange_data(int client, int server) {
     check(require(co_await vexio::write(client, request.data(), request.size()),
                   "async TCP request write") == request.size(),
           "incomplete TCP request write");
-    co_await receive(server, request);
+    co_awaits receive(server, request);
 
     require(Socket{}.shutdown(client), "shutdown(SHUT_WR)");
     char byte{};
@@ -207,7 +201,7 @@ vexio::Task<> exchange_data(int client, int server) {
         require(co_await vexio::write(server, response.data(), response.size()),
                 "async TCP response write") == response.size(),
         "incomplete TCP response write");
-    co_await receive(client, response);
+    co_awaits receive(client, response);
 }
 
 void test_loopback() {
@@ -252,8 +246,9 @@ void test_loopback() {
           "connected endpoints disagree with listener address");
 
     auto &loop = vexio::Loop::current();
-    vexio::spawn(loop, exchange_data(client.get(), server.get()));
-    loop.run();
+    require(vexio::spawn(loop, exchange_data(client.get(), server.get())),
+            "spawn");
+    require(loop.run(), "Loop::run");
 }
 
 void test_connection_refused() {

@@ -272,7 +272,8 @@ struct ProducerCtx {
             return pending.back().remaining() == 0;
         }
 
-        const bool filled_block = space != 0 || message.size() >= LogBlock::kCap;
+        const bool filled_block =
+            space != 0 || message.size() >= LogBlock::kCap;
         Blocks extra;
         size_t needed = message.size() - space;
         while (needed != 0) {
@@ -433,7 +434,8 @@ inline void AsyncLogger::drain(FileManager &out_file, bool trim_recycled) {
         {
             std::lock_guard lock(ctx->mutex);
             if (ctx->pending.empty() &&
-                (!trim_recycled || ctx->recycled.size() <= idle_recycle_limit)) {
+                (!trim_recycled ||
+                 ctx->recycled.size() <= idle_recycle_limit)) {
                 continue;
             }
             blocks.splice(blocks.end(), ctx->pending);
@@ -450,7 +452,8 @@ inline void AsyncLogger::drain(FileManager &out_file, bool trim_recycled) {
             // Release the excess after dropping the producer's lock.
             blocks.swap(ctx->recycled);
             for (size_t i = 0; i < idle_recycle_limit; ++i) {
-                ctx->recycled.splice(ctx->recycled.end(), blocks, blocks.begin());
+                ctx->recycled.splice(
+                    ctx->recycled.end(), blocks, blocks.begin());
             }
         }
     }
@@ -465,15 +468,16 @@ inline void AsyncLogger::run(const std::string &dir,
                              std::chrono::seconds flush_interval,
                              size_t check_per_count) {
     try {
-        FileManager out_file(dir, prefix, roll_size, flush_interval,
-                             check_per_count);
+        FileManager out_file(
+            dir, prefix, roll_size, flush_interval, check_per_count);
         bool done;
         do {
             bool idle;
             {
                 std::unique_lock lock(cv_mtx_);
-                idle = !cv_.wait_for(lock, flush_interval,
-                                     [this] { return has_work_ || done_; });
+                idle = !cv_.wait_for(lock, flush_interval, [this] {
+                    return has_work_ || done_;
+                });
                 has_work_ = false;
                 done = done_;
             }
@@ -708,7 +712,7 @@ inline void set_log_threshold(vexio::LogLevel lv) {
     constexpr void LOG_##name(                                                 \
         detail::WithSourceLocation<std::format_string<Args...>> fmt,           \
         Args &&...args) {                                                      \
-        return detail::log_fmt(vexio::LogLevel::name,                           \
+        return detail::log_fmt(vexio::LogLevel::name,                          \
                                std::move(fmt),                                 \
                                std::forward<Args>(args)...);                   \
     }
@@ -723,13 +727,18 @@ _FOREACH_LOG_LEVEL(_FUNCTION)
 #endif
 
 #if defined(NDEBUG)
-#define VEXIO_ASSERT(x, ...) (x)
+
+#define VEXIO_ASSERT(x, ...) ((void)0)
+
 #else
+
 #define VEXIO_ASSERT(x, ...)                                                   \
-    {                                                                          \
-        if (!(x)) {                                                            \
+    do {                                                                       \
+        if (!(x)) [[unlikely]] {                                               \
             LOG_ERROR("Assertion Failed: {}", __VA_ARGS__);                    \
             DEBUG_BREAK();                                                     \
+            std::abort();                                                      \
         }                                                                      \
-    }
+    } while (false)
+
 #endif

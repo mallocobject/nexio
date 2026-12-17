@@ -8,15 +8,20 @@
 #include "vexio/tcp/buffer.hpp"
 #include "vexio/tcp/socket.hpp"
 #include "vexio/util/noncopyable.hpp"
+#include "vexio/util/unique_fd.hpp"
 #include <cerrno>
+#include <fcntl.h>
+#include <utility>
 
 namespace vexio::detail {
+
+// 非阻塞字节流，non_block 由传递者保证
 class Stream : noncopyable {
   public:
     Stream(Stream &&other) noexcept
-        : read_fd(std::exchange(other.read_fd, -1)),
-          write_fd(std::exchange(other.write_fd, -1)),
-          sock_addr(other.sock_addr), read_buf(std::move(other.read_buf)),
+        : read_fd(std::move(other.read_fd)),
+          write_fd(std::move(other.write_fd)), sock_addr(other.sock_addr),
+          read_buf(std::move(other.read_buf)),
           write_buf(std::move(other.write_buf)),
           read_awaiter_(std::move(other.read_awaiter_)),
           write_awaiter_(std::move(other.write_awaiter_)) {
@@ -24,50 +29,26 @@ class Stream : noncopyable {
 
     Stream &operator=(Stream &&) = delete;
 
-    ~Stream() {
-        (void)close();
-    }
+    ~Stream() = default;
 
-    static Expected<Stream> create(int fd) {
-        if (auto exp = Socket::set_non_blocking(fd); !exp) {
-            return Unexpected{exp.error()};
-        }
-
-        const int w_fd = ::dup(fd);
+    static Expected<Stream> create(UniqueFd &&fd) {
+        UniqueFd w_fd{::fcntl(fd, F_DUPFD_CLOEXEC, 0)};
         if (w_fd == -1) {
             return Unexpected{from_errno(errno)};
         }
 
-        return Stream{fd, w_fd};
+        return Stream{std::move(fd), std::move(w_fd)};
     }
 
-    static Expected<Stream> create(int fd1, int fd2) {
-        // https://cppreference.cn/w/cpp/utility/expected
-        return Socket::set_non_blocking(fd1)
-            .and_then([fd2] { return Socket::set_non_blocking(fd2); })
-            .transform([fd1, fd2] { return Stream{fd1, fd2}; });
+    static Stream create(UniqueFd &&reader, UniqueFd &&writer) {
+        VEXIO_ASSERT(reader >= 0 && writer >= 0, "invalid stream descriptors");
+        VEXIO_ASSERT(reader != writer, "stream requires distinct descriptors");
+
+        return Stream{std::move(reader), std::move(writer)};
     }
 
     void set_local_addr(const Address &addr) {
         sock_addr = addr;
-    }
-
-    Expected<> close() {
-        const int rfd = std::exchange(read_fd, -1);
-        const int wfd = std::exchange(write_fd, -1);
-
-        Expected<> result{};
-        if (rfd >= 0) {
-            result = Socket::close(rfd);
-        }
-
-        // 相同的 fd 不能关两次，防止复活
-        if (wfd >= 0 && wfd != rfd) {
-            if (auto exp = Socket::close(wfd); !exp && result) {
-                result = exp;
-            }
-        }
-        return result;
     }
 
     Task<Expected<>> shutdown() {
@@ -77,11 +58,9 @@ class Stream : noncopyable {
 
         co_await co_await flush();
 
-        const int wfd = std::exchange(write_fd, -1);
-        auto result = Socket::shutdown(wfd, SHUT_WR);
-        if (wfd != read_fd) {
-            (void)Socket::close(wfd);
-        }
+        auto result = Socket::shutdown(write_fd, SHUT_WR);
+        write_fd.reset();
+
         co_return result;
     }
 
@@ -190,8 +169,8 @@ class Stream : noncopyable {
         co_return co_await flush();
     }
 
-    int read_fd{-1};
-    int write_fd{-1};
+    UniqueFd read_fd{-1};
+    UniqueFd write_fd{-1};
 
     Address sock_addr{};
 
@@ -199,8 +178,9 @@ class Stream : noncopyable {
     Buffer write_buf{};
 
   private:
-    explicit Stream(int fd1, int fd2)
-        : read_fd(fd1), write_fd(fd2), read_awaiter_(fd1), write_awaiter_(fd2) {
+    Stream(UniqueFd &&fd1, UniqueFd &&fd2)
+        : read_fd(std::move(fd1)), write_fd(std::move(fd2)),
+          read_awaiter_(read_fd), write_awaiter_(write_fd) {
     }
 
     Task<Expected<>> flush() {

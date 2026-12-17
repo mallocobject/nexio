@@ -32,3 +32,8 @@ target_link_libraries(stream_test PRIVATE vexio::vexio)
 add_executable(stream_write_bench stream_write_bench.cpp)
 target_link_libraries(stream_write_bench PRIVATE vexio::vexio)
 target_link_options(stream_write_bench PRIVATE "LINKER:--wrap=epoll_wait")
+
+add_executable(server_test server_test.cpp)
+target_link_libraries(server_test PRIVATE vexio::vexio Threads::Threads)
+target_link_options(server_test PRIVATE
+    "LINKER:--wrap=accept4" "LINKER:--wrap=epoll_create1" "LINKER:--wrap=epoll_wait")
