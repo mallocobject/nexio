@@ -1,6 +1,6 @@
 #pragma once
 
-#include "vexio/async/expected.hpp"
+#include "vexio/util/expected.hpp"
 #include "vexio/util/noncopyable.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -12,36 +12,40 @@
 #include <unistd.h>
 #include <vector>
 
-namespace vexio::detail {
+namespace vexio::async {
+namespace detail {
 enum class WaitId : std::uint64_t { null = 0 };
 
-inline Expected<WaitId> allocate_wait_id(WaitId &next) {
+inline util::Expected<WaitId> allocate_wait_id(WaitId &next) {
     const auto id = next;
     if (id == WaitId::null) [[unlikely]] {
-        return Unexpected{make_error_code(Error::ResourceExhausted)};
+        return util::Unexpected{
+            util::make_error_code(util::Error::ResourceExhausted)};
     }
     next = static_cast<WaitId>(static_cast<std::uint64_t>(id) + 1);
     return id;
 }
+} // namespace detail
 
 struct FdRegistration {
     inline static constexpr std::uint32_t ReadEvent{EPOLLIN};
     inline static constexpr std::uint32_t WriteEvent{EPOLLOUT};
 
     int fd_{-1};
-    WaitId wait_id_{WaitId::null};
+    detail::WaitId wait_id_{detail::WaitId::null};
     std::uint32_t flags_{EPOLLONESHOT};
 };
 
-class Poller : noncopyable {
+namespace detail {
+class Poller : util::noncopyable {
   public:
-    [[nodiscard]] Expected<> prepare() {
+    [[nodiscard]] util::Expected<> prepare() {
         if (epfd_ >= 0) {
             return {};
         }
         epfd_ = ::epoll_create1(EPOLL_CLOEXEC);
         if (epfd_ == -1) {
-            return Unexpected{from_errno(errno)};
+            return util::Unexpected{util::from_errno(errno)};
         }
         return {};
     }
@@ -52,7 +56,7 @@ class Poller : noncopyable {
         }
     }
 
-    Expected<> add(const FdRegistration &event) {
+    util::Expected<> add(const FdRegistration &event) {
         if (evs_.size() <= registered_) {
             const size_t grow = evs_.size() < 1024
                                     ? evs_.size() * 2
@@ -63,18 +67,18 @@ class Poller : noncopyable {
         return ctl(EPOLL_CTL_ADD, event).transform([this]() { ++registered_; });
     }
 
-    Expected<> modify(const FdRegistration &event) {
+    util::Expected<> modify(const FdRegistration &event) {
         return ctl(EPOLL_CTL_MOD, event);
     }
 
-    Expected<> remove(const FdRegistration &event) {
+    util::Expected<> remove(const FdRegistration &event) {
         return ctl(EPOLL_CTL_DEL, event).transform([this]() {
             this->registered_--;
         });
     }
 
     // The returned view is valid until the next wait() or Poller destruction.
-    auto wait(int timeout_ms) -> Expected<std::span<const WaitId>> {
+    auto wait(int timeout_ms) -> util::Expected<std::span<const WaitId>> {
         if (evs_.empty()) {
             evs_.resize(64);
         }
@@ -86,7 +90,7 @@ class Poller : noncopyable {
             if (errno == EINTR) {
                 return {};
             }
-            return Unexpected{from_errno(errno)};
+            return util::Unexpected{util::from_errno(errno)};
         } else if (n == 0) {
             return {};
         }
@@ -106,13 +110,13 @@ class Poller : noncopyable {
     }
 
   private:
-    Expected<> ctl(int op, const FdRegistration &event) {
+    util::Expected<> ctl(int op, const FdRegistration &event) {
         epoll_event ev{};
         ev.events = event.flags_;
         ev.data.u64 = static_cast<std::uint64_t>(event.wait_id_);
 
         if (::epoll_ctl(epfd_, op, event.fd_, &ev) == -1) {
-            return Unexpected{from_errno(errno)};
+            return util::Unexpected{util::from_errno(errno)};
         }
 
         return {};
@@ -123,4 +127,5 @@ class Poller : noncopyable {
     std::vector<epoll_event> evs_;
     std::vector<WaitId> ready_;
 };
-} // namespace vexio::detail
+} // namespace detail
+} // namespace vexio::async

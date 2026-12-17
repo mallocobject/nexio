@@ -1,5 +1,6 @@
 #include "vexio/async/when_any.hpp"
 #include "vexio/net/server.hpp"
+#include "vexio/util/expected.hpp"
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -18,14 +19,14 @@
 #include <unistd.h>
 
 namespace {
-using vexio::Expected;
-using vexio::Loop;
-using vexio::Task;
-using vexio::detail::Address;
-using vexio::detail::Server;
-using vexio::detail::Socket;
-using vexio::detail::Stream;
-using vexio::detail::UniqueFd;
+using vexio::async::Loop;
+using vexio::async::Task;
+using vexio::net::Server;
+using vexio::net::Stream;
+using vexio::tcp::Address;
+using vexio::tcp::Socket;
+using vexio::util::Expected;
+using vexio::util::UniqueFd;
 using namespace std::chrono_literals;
 
 thread_local int accept_error = 0;
@@ -88,7 +89,7 @@ struct TestServer : Server {
         ++handled;
         if (std::exchange(throw_once, false)) {
             while (accepted_count < hold_until) {
-                co_awaits vexio::sleep_for(1ms);
+                co_awaits vexio::async::sleep_for(1ms);
             }
             throw std::runtime_error("test handler exception");
         }
@@ -102,14 +103,14 @@ void test_configuration() {
     const auto invalid_loop =
         server.listen(0).loop(0).listen("bad", 80).start();
     check(!invalid_loop &&
-              invalid_loop.error() ==
-                  vexio::make_error_code(vexio::Error::InvalidOperation),
+              invalid_loop.error() == vexio::util::make_error_code(
+                                          vexio::util::Error::InvalidOperation),
           "invalid address overwrote an earlier configuration error");
     TestServer invalid;
     const auto invalid_ip = invalid.listen("127.0.0.256", 80).listen(0).start();
     check(!invalid_ip &&
-              invalid_ip.error() ==
-                  vexio::make_error_code(vexio::Error::InvalidAddress),
+              invalid_ip.error() == vexio::util::make_error_code(
+                                        vexio::util::Error::InvalidAddress),
           "invalid address did not reach start");
     Listener occupied;
     TestServer conflict;
@@ -123,8 +124,9 @@ void test_loop_failure() {
     TestServer server;
     fail_epoll = true;
     auto result = server.loop(3).listen(0).start();
-    check(!result && result.error() == vexio::make_error_code(
-                                           vexio::Error::ResourceExhausted),
+    check(!result &&
+              result.error() == vexio::util::make_error_code(
+                                    vexio::util::Error::ResourceExhausted),
           "worker epoll failure did not reach start");
 }
 
@@ -136,11 +138,12 @@ Task<> mark_started(bool &started) {
 void test_busy_loop() {
     auto &loop = Loop::current();
     bool started = false;
-    require(vexio::spawn(loop, mark_started(started)));
+    require(vexio::async::spawn(loop, mark_started(started)));
     TestServer server;
     auto result = server.listen(0).start();
-    check(!result && result.error() ==
-                         vexio::make_error_code(vexio::Error::InvalidOperation),
+    check(!result &&
+              result.error() == vexio::util::make_error_code(
+                                    vexio::util::Error::InvalidOperation),
           "server took over a loop with pending tasks");
     check(!started, "server ran an unrelated task");
     require(loop.run());
@@ -150,7 +153,7 @@ void test_busy_loop() {
 void test_poll_failure() {
     auto &loop = Loop::current();
     bool started = false;
-    require(vexio::spawn(loop, mark_started(started)));
+    require(vexio::async::spawn(loop, mark_started(started)));
     polls_before_failure = 0;
     auto once = loop.run_once();
     check(!once && once.error() == std::errc::io_error && !loop.is_running(),
@@ -176,15 +179,15 @@ void test_server_poll_failure() {
 }
 
 void test_wait_id_exhaustion() {
-    using vexio::detail::WaitId;
+    using vexio::async::detail::WaitId;
     auto next = static_cast<WaitId>(UINT64_MAX);
-    check(require(vexio::detail::allocate_wait_id(next)) ==
+    check(require(vexio::async::detail::allocate_wait_id(next)) ==
               static_cast<WaitId>(UINT64_MAX),
           "last wait ID was not usable");
-    auto result = vexio::detail::allocate_wait_id(next);
+    auto result = vexio::async::detail::allocate_wait_id(next);
     check(!result &&
-              result.error() ==
-                  vexio::make_error_code(vexio::Error::ResourceExhausted) &&
+              result.error() == vexio::util::make_error_code(
+                                    vexio::util::Error::ResourceExhausted) &&
               next == WaitId::null,
           "wait ID exhaustion was not reported");
 }
@@ -227,17 +230,18 @@ struct MultiServer : Server {
         for (int i = 0; i < clients_per_loop; ++i) {
             clients[i] = connect_to(fd);
             const auto token = static_cast<unsigned char>(first_token + i);
-            check(require(co_await vexio::write(clients[i], &token, 1)) == 1,
+            check(require(
+                      co_await vexio::async::write(clients[i], &token, 1)) == 1,
                   "short token write");
         }
         for (int i = 0; i < clients_per_loop; ++i) {
             unsigned char byte{};
-            auto n = co_await vexio::read(clients[i], &byte, 1);
+            auto n = co_await vexio::async::read(clients[i], &byte, 1);
             check(require(n) == 1 && byte == first_token + i, "bad reply");
             ++replies;
         }
         while (replies < count * clients_per_loop) {
-            co_awaits vexio::sleep_for(1ms);
+            co_awaits vexio::async::sleep_for(1ms);
         }
         co_return Expected<>{};
     }
@@ -251,8 +255,8 @@ struct MultiServer : Server {
             listeners.insert(fd);
             ports.insert(require(Socket::get_socket_name(fd)).port());
         }
-        auto result = co_await vexio::when_any(this->Server::server_loop(fd),
-                                               exchange(fd, first_token));
+        auto result = co_await vexio::async::when_any(
+            this->Server::server_loop(fd), exchange(fd, first_token));
         check(require(result).index() == 1, "accept exited before client");
         co_return Expected<>{};
     }
@@ -280,8 +284,8 @@ void test_batch() {
     int accepted = 0;
     server.on_accept([&](int, const Address &) { ++accepted; });
     auto &loop = Loop::current();
-    auto id =
-        require(vexio::spawn(loop, server.server_loop(listener.fd.get())));
+    auto id = require(
+        vexio::async::spawn(loop, server.server_loop(listener.fd.get())));
     require(loop.run_once());
     std::vector<UniqueFd> clients;
     for (int i = 0; i < 70; ++i) {
@@ -310,8 +314,8 @@ void test_slots() {
         }
     });
     auto &loop = Loop::current();
-    auto id =
-        require(vexio::spawn(loop, server.server_loop(listener.fd.get())));
+    auto id = require(
+        vexio::async::spawn(loop, server.server_loop(listener.fd.get())));
     require(loop.run_once());
     auto failed_callback = connect_to(listener.fd.get());
     auto failed_handler = connect_to(listener.fd.get());
@@ -331,7 +335,8 @@ void test_slots() {
     }
 
     auto next = connect_to(listener.fd.get());
-    id = require(vexio::spawn(loop, server.server_loop(listener.fd.get())));
+    id = require(
+        vexio::async::spawn(loop, server.server_loop(listener.fd.get())));
     require(loop.run_once());
     require(loop.run_once());
     loop.cancel(id);
@@ -345,8 +350,8 @@ void test_emfile() {
     TestServer server;
     auto &loop = Loop::current();
     const auto before = fd_count();
-    auto id =
-        require(vexio::spawn(loop, server.server_loop(listener.fd.get())));
+    auto id = require(
+        vexio::async::spawn(loop, server.server_loop(listener.fd.get())));
     require(loop.run_once());
     check(fd_count() == before + 2, "listener did not reserve two fds");
     auto dropped = connect_to(listener.fd.get());
@@ -370,8 +375,8 @@ void test_dup_failure() {
     TestServer server;
     server.set_max_num_connections(1);
     auto &loop = Loop::current();
-    auto id =
-        require(vexio::spawn(loop, server.server_loop(listener.fd.get())));
+    auto id = require(
+        vexio::async::spawn(loop, server.server_loop(listener.fd.get())));
     require(loop.run_once());
     auto dropped = connect_to(listener.fd.get());
     auto next = connect_to(listener.fd.get());

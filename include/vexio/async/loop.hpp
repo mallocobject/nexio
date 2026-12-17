@@ -2,6 +2,7 @@
 
 #include "vexio/async/poller.hpp"
 #include "vexio/async/task_context.hpp"
+#include "vexio/util/expected.hpp"
 #include "vexio/util/logger.hpp"
 #include "vexio/util/noncopyable.hpp"
 #include <algorithm>
@@ -19,14 +20,14 @@
 #include <variant>
 #include <vector>
 
-namespace vexio {
+namespace vexio::async {
 template <typename T>
 class Task;
 
-namespace detail {
 template <std::uint32_t EventType>
 struct FdAwaiter;
 
+namespace detail {
 template <typename Dura>
 struct TimerAwaiter;
 
@@ -42,7 +43,7 @@ struct CoroutineFrameDeleter {
 using CoroutineFrame = std::unique_ptr<void, CoroutineFrameDeleter>;
 
 struct TaskCompletion {
-    Expected<> (*collect)(std::coroutine_handle<>, void *) noexcept;
+    util::Expected<> (*collect)(std::coroutine_handle<>, void *) noexcept;
     void *result{nullptr};
     TaskId parent{TaskId::null};
     void (*cancel)(void *) noexcept {nullptr};
@@ -50,14 +51,14 @@ struct TaskCompletion {
 };
 } // namespace detail
 
-class Loop : noncopyable {
+class Loop : util::noncopyable {
   private:
     template <typename T>
     friend class Task;
     template <typename T>
     friend struct detail::TaskPromise;
     template <std::uint32_t EventType>
-    friend struct detail::FdAwaiter;
+    friend struct FdAwaiter;
     template <typename Dura>
     friend struct detail::TimerAwaiter;
 
@@ -102,8 +103,8 @@ class Loop : noncopyable {
 
     struct WaitRecord {
         TaskId task;
-        Expected<> *result;
-        std::variant<detail::FdRegistration, Timers::iterator> registration;
+        util::Expected<> *result;
+        std::variant<FdRegistration, Timers::iterator> registration;
     };
 
   public:
@@ -121,9 +122,10 @@ class Loop : noncopyable {
     }
 
     // Server 在启动屏障前检查 epoll，普通调用者可直接调用 run()。
-    [[nodiscard]] Expected<> prepare() {
+    [[nodiscard]] util::Expected<> prepare() {
         if (this != &current() || running_) [[unlikely]] {
-            return Unexpected{make_error_code(Error::InvalidOperation)};
+            return util::Unexpected{
+                util::make_error_code(util::Error::InvalidOperation)};
         }
         return poller_.prepare();
     }
@@ -136,8 +138,7 @@ class Loop : noncopyable {
             return;
         }
         for (auto &[id, wait] : waits_) {
-            if (auto *fd =
-                    std::get_if<detail::FdRegistration>(&wait.registration)) {
+            if (auto *fd = std::get_if<FdRegistration>(&wait.registration)) {
                 (void)poller_.remove(*fd);
             }
         }
@@ -162,7 +163,7 @@ class Loop : noncopyable {
         return request_stop(id, task->second.stop_source);
     }
 
-    [[nodiscard]] Expected<> run() {
+    [[nodiscard]] util::Expected<> run() {
         do {
             if (auto result = run_once(); !result) [[unlikely]] {
                 return result;
@@ -171,7 +172,7 @@ class Loop : noncopyable {
         return {};
     }
 
-    [[nodiscard]] Expected<> run_once() {
+    [[nodiscard]] util::Expected<> run_once() {
         VEXIO_ASSERT(this == &current(), "drive the loop on its own thread");
         VEXIO_ASSERT(!running_, "the event loop is already running");
         if (auto result = prepare(); !result) [[unlikely]] {
@@ -208,7 +209,7 @@ class Loop : noncopyable {
 
         auto events = poller_.wait(timeout_ms);
         if (!events) [[unlikely]] {
-            return Unexpected{events.error()};
+            return util::Unexpected{events.error()};
         }
         for (WaitId id : *events) {
             complete_wait(id, {});
@@ -241,14 +242,15 @@ class Loop : noncopyable {
   private:
     Loop() = default;
 
-    Expected<TaskId> submit(detail::CoroutineFrame frame,
-                            detail::TaskContext &context,
-                            std::stop_token token,
-                            detail::TaskCompletion completion) {
+    util::Expected<TaskId> submit(detail::CoroutineFrame frame,
+                                  detail::TaskContext &context,
+                                  std::stop_token token,
+                                  detail::TaskCompletion completion) {
         VEXIO_ASSERT(this == &current(),
                      "submit tasks on the event loop's thread");
         if (this != &current()) [[unlikely]] {
-            return Unexpected{make_error_code(Error::InvalidOperation)};
+            return util::Unexpected{
+                util::make_error_code(util::Error::InvalidOperation)};
         }
 
         // Each live task can enqueue at most one cancellation. Entries for
@@ -262,7 +264,7 @@ class Loop : noncopyable {
 
         const auto allocated = detail::allocate_task_id();
         if (!allocated) [[unlikely]] {
-            return Unexpected{allocated.error()};
+            return util::Unexpected{allocated.error()};
         }
         const TaskId id = *allocated;
         auto entry = tasks_.try_emplace(id, std::move(frame), completion).first;
@@ -277,17 +279,18 @@ class Loop : noncopyable {
     }
 
     bool wait_for_fd(const detail::TaskContext &context,
-                     detail::FdRegistration registration,
-                     Expected<> &result) {
+                     FdRegistration registration,
+                     util::Expected<> &result) {
         if (context.token.stop_requested()) {
-            result = Unexpected{make_error_code(Error::Cancelled)};
+            result =
+                util::Unexpected{util::make_error_code(util::Error::Cancelled)};
             return false;
         }
 
         auto &task = tasks_.at(context.id);
         const auto allocated = detail::allocate_wait_id(next_wait_id_);
         if (!allocated) [[unlikely]] {
-            result = Unexpected{allocated.error()};
+            result = util::Unexpected{allocated.error()};
             return false;
         }
         const WaitId id = *allocated;
@@ -306,16 +309,17 @@ class Loop : noncopyable {
 
     bool wait_for_timer(const detail::TaskContext &context,
                         Duration duration,
-                        Expected<> &result) {
+                        util::Expected<> &result) {
         if (context.token.stop_requested()) {
-            result = Unexpected{make_error_code(Error::Cancelled)};
+            result =
+                util::Unexpected{util::make_error_code(util::Error::Cancelled)};
             return false;
         }
 
         auto &task = tasks_.at(context.id);
         const auto allocated = detail::allocate_wait_id(next_wait_id_);
         if (!allocated) [[unlikely]] {
-            result = Unexpected{allocated.error()};
+            result = util::Unexpected{allocated.error()};
             return false;
         }
         const WaitId id = *allocated;
@@ -348,21 +352,21 @@ class Loop : noncopyable {
             if (task != tasks_.end() &&
                 task->second.active_wait != WaitId::null) {
                 complete_wait(task->second.active_wait,
-                              Unexpected{make_error_code(Error::Cancelled)});
+                              util::Unexpected{util::make_error_code(
+                                  util::Error::Cancelled)});
             }
         }
         pending_cancellations_.clear();
     }
 
-    void complete_wait(WaitId id, Expected<> result) {
+    void complete_wait(WaitId id, util::Expected<> result) {
         auto wait = waits_.extract(id);
         if (wait.empty()) {
             return;
         }
 
         auto &record = wait.mapped();
-        if (auto *fd =
-                std::get_if<detail::FdRegistration>(&record.registration)) {
+        if (auto *fd = std::get_if<FdRegistration>(&record.registration)) {
             (void)poller_.remove(*fd);
         } else {
             timers_.erase(std::get<Timers::iterator>(record.registration));
@@ -405,7 +409,7 @@ class Loop : noncopyable {
         task.state = TaskState::ShortCircuited;
     }
 
-    Expected<> run_task(TaskId id, TaskRecord &task) {
+    util::Expected<> run_task(TaskId id, TaskRecord &task) {
         if (!task.started && task.stop_source.stop_requested()) {
             // The promise has no result until the coroutine body has run.
             return finish_task(id, {});
@@ -425,12 +429,12 @@ class Loop : noncopyable {
         return finish_task(id, handle);
     }
 
-    Expected<> finish_task(TaskId id, std::coroutine_handle<> handle) {
+    util::Expected<> finish_task(TaskId id, std::coroutine_handle<> handle) {
         auto finished = tasks_.extract(id);
         auto &completed = finished.mapped();
         const auto &completion = completed.completion;
         completed.upstream_stop.reset();
-        Expected<> result;
+        util::Expected<> result;
         if (handle) {
             result = completion.collect(handle, completion.result);
         } else if (completion.cancel) {
@@ -456,4 +460,4 @@ class Loop : noncopyable {
     TaskId ready_tail_{TaskId::null};
     bool running_{false};
 };
-} // namespace vexio
+} // namespace vexio::async

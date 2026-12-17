@@ -2,6 +2,7 @@
 #include "vexio/async/loop.hpp"
 #include "vexio/async/sleep.hpp"
 #include "vexio/async/task.hpp"
+#include "vexio/util/expected.hpp"
 #include <array>
 #include <barrier>
 #include <cerrno>
@@ -25,18 +26,18 @@ void check(bool condition, const char *message) {
 }
 
 template <typename T>
-vexio::TaskId require_spawn(vexio::Loop &loop,
-                            vexio::Task<T> task,
-                            std::stop_token token = {}) {
-    auto result = vexio::spawn(loop, std::move(task), std::move(token));
+vexio::async::TaskId require_spawn(vexio::async::Loop &loop,
+                                   vexio::async::Task<T> task,
+                                   std::stop_token token = {}) {
+    auto result = vexio::async::spawn(loop, std::move(task), std::move(token));
     check(result.has_value(), "spawn failed");
     return *result;
 }
 
 template <typename T>
-bool cancelled(const vexio::Expected<T> &result) {
-    return !result &&
-           result.error() == vexio::make_error_code(vexio::Error::Cancelled);
+bool cancelled(const vexio::util::Expected<T> &result) {
+    return !result && result.error() == vexio::util::make_error_code(
+                                            vexio::util::Error::Cancelled);
 }
 
 struct SocketPair {
@@ -53,7 +54,7 @@ struct SocketPair {
     }
 };
 
-vexio::Task<int> mark_started(bool &started) {
+vexio::async::Task<int> mark_started(bool &started) {
     started = true;
     co_return 42;
 }
@@ -61,13 +62,14 @@ vexio::Task<int> mark_started(bool &started) {
 void test_task_ids_are_unique_across_loops() {
     constexpr std::size_t thread_count = 4;
     constexpr std::size_t tasks_per_thread = 256;
-    std::array<std::array<vexio::TaskId, tasks_per_thread>, thread_count> ids{};
+    std::array<std::array<vexio::async::TaskId, tasks_per_thread>, thread_count>
+        ids{};
     std::barrier start{static_cast<std::ptrdiff_t>(thread_count)};
     std::array<std::jthread, thread_count> threads;
 
     for (std::size_t i = 0; i < thread_count; ++i) {
         threads[i] = std::jthread([&start, &thread_ids = ids[i]] {
-            auto &loop = vexio::Loop::current();
+            auto &loop = vexio::async::Loop::current();
             bool started = false;
             start.arrive_and_wait();
             for (auto &id : thread_ids) {
@@ -80,45 +82,48 @@ void test_task_ids_are_unique_across_loops() {
         thread.join();
     }
 
-    std::unordered_set<vexio::TaskId> seen;
+    std::unordered_set<vexio::async::TaskId> seen;
     for (const auto &thread_ids : ids) {
         for (const auto id : thread_ids) {
-            check(id != vexio::TaskId::null && seen.insert(id).second,
+            check(id != vexio::async::TaskId::null && seen.insert(id).second,
                   "task ID is null or repeated across loops");
         }
     }
 }
 
-vexio::Task<> cancel_before_child(vexio::Loop &loop,
-                                  const vexio::TaskId &id,
-                                  bool &child_started) {
+vexio::async::Task<> cancel_before_child(vexio::async::Loop &loop,
+                                         const vexio::async::TaskId &id,
+                                         bool &child_started) {
     check(loop.cancel(id), "running task could not request cancellation");
     check(cancelled(co_await mark_started(child_started)),
           "unstarted child did not return cancellation");
 }
 
-vexio::Task<> long_timer(vexio::Expected<> &result) {
-    result = co_await vexio::sleep_for(1h);
+vexio::async::Task<> long_timer(vexio::util::Expected<> &result) {
+    result = co_await vexio::async::sleep_for(1h);
 }
 
-vexio::Task<> read_branch(int fd, char &byte, vexio::Expected<size_t> &result) {
-    result = co_await vexio::read(fd, &byte, 1);
+vexio::async::Task<>
+read_branch(int fd, char &byte, vexio::util::Expected<size_t> &result) {
+    result = co_await vexio::async::read(fd, &byte, 1);
 }
 
-vexio::Task<> write_branch(int fd, vexio::Expected<size_t> &result) {
-    result = co_await vexio::write(fd, "v", 1);
+vexio::async::Task<> write_branch(int fd,
+                                  vexio::util::Expected<size_t> &result) {
+    result = co_await vexio::async::write(fd, "v", 1);
 }
 
-vexio::Task<> cancel_other(vexio::Loop &loop, vexio::TaskId id) {
+vexio::async::Task<> cancel_other(vexio::async::Loop &loop,
+                                  vexio::async::TaskId id) {
     check(loop.cancel(id), "could not cancel ready reader");
     co_return;
 }
 
-void test_large_first_ready_batch(vexio::Loop &loop) {
+void test_large_first_ready_batch(vexio::async::Loop &loop) {
     constexpr std::size_t count = 65;
     std::array<SocketPair, count> sockets;
     std::array<char, count> bytes{};
-    std::array<vexio::Expected<size_t>, count> results;
+    std::array<vexio::util::Expected<size_t>, count> results;
     for (std::size_t i = 0; i < count; ++i) {
         require_spawn(loop,
                       read_branch(sockets[i].fds[0], bytes[i], results[i]));
@@ -138,8 +143,9 @@ void test_large_first_ready_batch(vexio::Loop &loop) {
     }
 }
 
-void test_queued_and_nested_cancellation(vexio::Loop &loop) {
-    check(!loop.cancel(vexio::TaskId::null), "null task ID was cancelled");
+void test_queued_and_nested_cancellation(vexio::async::Loop &loop) {
+    check(!loop.cancel(vexio::async::TaskId::null),
+          "null task ID was cancelled");
     bool started = false;
     const auto queued = require_spawn(loop, mark_started(started));
     check(loop.cancel(queued), "queued task could not be cancelled");
@@ -148,14 +154,14 @@ void test_queued_and_nested_cancellation(vexio::Loop &loop) {
     check(!started, "cancelled root task ran");
     check(!loop.cancel(queued), "finished task could still be cancelled");
 
-    vexio::TaskId parent = vexio::TaskId::null;
+    vexio::async::TaskId parent = vexio::async::TaskId::null;
     parent = require_spawn(loop, cancel_before_child(loop, parent, started));
     check(loop.run().has_value(), "Loop::run failed");
     check(!started, "child of cancelled parent ran");
 }
 
-void test_timer_cancellation(vexio::Loop &loop) {
-    vexio::Expected<> result;
+void test_timer_cancellation(vexio::async::Loop &loop) {
+    vexio::util::Expected<> result;
     const auto timer = require_spawn(loop, long_timer(result));
     check(loop.run_once().has_value(), "Loop::run_once failed");
     check(loop.cancel(timer), "waiting timer could not be cancelled");
@@ -163,15 +169,15 @@ void test_timer_cancellation(vexio::Loop &loop) {
     check(cancelled(result), "timer did not return cancellation");
 }
 
-vexio::Task<> consecutive_timers(bool &first_finished,
-                                 vexio::Expected<> &second) {
-    first_finished = (co_await vexio::sleep_for(0ns)).has_value();
-    second = co_await vexio::sleep_for(1h);
+vexio::async::Task<> consecutive_timers(bool &first_finished,
+                                        vexio::util::Expected<> &second) {
+    first_finished = (co_await vexio::async::sleep_for(0ns)).has_value();
+    second = co_await vexio::async::sleep_for(1h);
 }
 
-void test_cancel_second_wait(vexio::Loop &loop) {
+void test_cancel_second_wait(vexio::async::Loop &loop) {
     bool first_finished = false;
-    vexio::Expected<> second;
+    vexio::util::Expected<> second;
     const auto task =
         require_spawn(loop, consecutive_timers(first_finished, second));
     check(loop.run_once().has_value(),
@@ -185,16 +191,16 @@ void test_cancel_second_wait(vexio::Loop &loop) {
     check(cancelled(second), "cancellation did not target the current wait");
 }
 
-vexio::Task<> request_stop_later(std::stop_source &source) {
-    auto elapsed = co_await vexio::sleep_for(1ms);
+vexio::async::Task<> request_stop_later(std::stop_source &source) {
+    auto elapsed = co_await vexio::async::sleep_for(1ms);
     check(elapsed.has_value(), "stop timer did not finish");
     check(source.request_stop(), "stop request was not accepted");
 }
 
-void test_stop_source_cancellation(vexio::Loop &loop) {
+void test_stop_source_cancellation(vexio::async::Loop &loop) {
     SocketPair sockets;
     std::stop_source source;
-    vexio::Expected<size_t> result;
+    vexio::util::Expected<size_t> result;
     char byte{};
     require_spawn(
         loop, read_branch(sockets.fds[0], byte, result), source.get_token());
@@ -208,10 +214,10 @@ void test_stop_source_cancellation(vexio::Loop &loop) {
     check(cancelled(result), "stop source did not cancel the fd wait");
 }
 
-void test_cancel_in_ready_batch(vexio::Loop &loop) {
+void test_cancel_in_ready_batch(vexio::async::Loop &loop) {
     SocketPair sockets;
     std::stop_source source;
-    vexio::Expected<size_t> result;
+    vexio::util::Expected<size_t> result;
     char byte{};
     require_spawn(
         loop, read_branch(sockets.fds[0], byte, result), source.get_token());
@@ -229,9 +235,9 @@ void test_cancel_in_ready_batch(vexio::Loop &loop) {
           "fd registration was not released after cancellation");
 }
 
-void test_cancel_after_io_ready(vexio::Loop &loop) {
+void test_cancel_after_io_ready(vexio::async::Loop &loop) {
     SocketPair sockets;
-    vexio::Expected<size_t> result;
+    vexio::util::Expected<size_t> result;
     char byte{};
     const auto reader =
         require_spawn(loop, read_branch(sockets.fds[0], byte, result));
@@ -247,7 +253,7 @@ void test_cancel_after_io_ready(vexio::Loop &loop) {
           "reader consumed data after cancellation");
 }
 
-void test_write_cancellation(vexio::Loop &loop) {
+void test_write_cancellation(vexio::async::Loop &loop) {
     SocketPair sockets;
     std::array<char, 8192> fill{};
     while (::write(sockets.fds[0], fill.data(), fill.size()) > 0) {
@@ -255,7 +261,7 @@ void test_write_cancellation(vexio::Loop &loop) {
     check(errno == EAGAIN || errno == EWOULDBLOCK,
           "socket send buffer did not fill");
 
-    vexio::Expected<size_t> result;
+    vexio::util::Expected<size_t> result;
     const auto writer =
         require_spawn(loop, write_branch(sockets.fds[0], result));
     check(loop.run_once().has_value(), "Loop::run_once failed");
@@ -268,7 +274,7 @@ void test_write_cancellation(vexio::Loop &loop) {
 
 int main() {
     test_task_ids_are_unique_across_loops();
-    auto &loop = vexio::Loop::current();
+    auto &loop = vexio::async::Loop::current();
     test_large_first_ready_batch(loop);
     test_queued_and_nested_cancellation(loop);
     test_timer_cancellation(loop);

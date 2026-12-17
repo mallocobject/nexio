@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace vexio::detail {
+namespace vexio::util {
 template <typename T>
     requires((std::is_integral_v<T> && !std::is_same_v<T, bool>) ||
              std::is_floating_point_v<T>)
@@ -34,4 +34,4 @@ template <typename T>
 constexpr T be2host(T x) noexcept {
     return host2be(x);
 }
-} // namespace vexio::detail
+} // namespace vexio::util

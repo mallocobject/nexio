@@ -1,4 +1,5 @@
 #include "vexio/tcp/buffer.hpp"
+#include "vexio/util/expected.hpp"
 #include <cerrno>
 #include <csignal>
 #include <cstddef>
@@ -16,7 +17,7 @@
 #include <utility>
 
 namespace {
-using vexio::detail::Buffer;
+using vexio::tcp::Buffer;
 using namespace std::string_view_literals;
 
 void check(bool condition, const char *message) {
@@ -154,7 +155,7 @@ void test_integers() {
           "retrieve_integer did not round-trip the payload");
     buffer.append_integer(std::uint8_t{42});
     const auto insufficient =
-        vexio::make_error_code(vexio::Error::InsufficientData);
+        vexio::util::make_error_code(vexio::util::Error::InsufficientData);
     const auto peek = buffer.peek_integer<std::uint16_t>();
     check(!peek && peek.error() == insufficient && buffer.readable_bytes() == 1,
           "peek_integer did not preserve a truncated field");
@@ -311,12 +312,14 @@ void test_read_fd() {
     pipe.close_writer();
     const auto eof = buffer.read_fd(pipe.read_end());
     check(!eof &&
-              eof.error() == vexio::make_error_code(vexio::Error::BrokenPipe) &&
+              eof.error() == vexio::util::make_error_code(
+                                 vexio::util::Error::BrokenPipe) &&
               buffer.peek_string() == "prefix:ok" + payload,
           "EOF did not return BrokenPipe and retain unread data");
     const auto invalid = buffer.read_fd(-1);
-    check(!invalid && invalid.error() == vexio::make_error_code(
-                                             vexio::Error::InvalidOperation),
+    check(!invalid &&
+              invalid.error() == vexio::util::make_error_code(
+                                     vexio::util::Error::InvalidOperation),
           "bad descriptor did not return InvalidOperation");
 }
 } // namespace

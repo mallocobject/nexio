@@ -1,8 +1,10 @@
 #pragma once
 
+#include <cerrno>
 #include <expected>
 #include <system_error>
-namespace vexio {
+
+namespace vexio::util {
 enum class Error : int {
     Success = 0,
     Timeout = 1,           // 操作超时
@@ -64,7 +66,6 @@ inline std::error_code make_error_code(Error e) {
     return {static_cast<int>(e), error_category()};
 }
 
-namespace detail {
 inline std::error_code from_errno(int err) {
     if (err == 0)
         return {};
@@ -111,10 +112,9 @@ inline std::error_code from_errno(int err) {
         return ec;
     }
 }
-} // namespace detail
 
 template <typename T = void>
 using Expected = std::expected<T, std::error_code>;
 
 using Unexpected = std::unexpected<std::error_code>;
-} // namespace vexio
+} // namespace vexio::util

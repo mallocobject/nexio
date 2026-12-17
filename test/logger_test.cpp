@@ -59,8 +59,9 @@ fs::path wait_for_bytes(const fs::path &dir, size_t bytes) {
 
 void full_block_wakes_writer_and_shutdown_drains() {
     LogDirectory dir;
-    detail::AsyncLogger logger(dir.utf8_path(), "wake-", 4 * 1024 * 1024, 30s);
-    const std::string full(detail::LogBlock::kCap, 'x');
+    vexio::util::detail::AsyncLogger logger(
+        dir.utf8_path(), "wake-", 4 * 1024 * 1024, 30s);
+    const std::string full(vexio::util::detail::LogBlock::kCap, 'x');
     logger.append_message(full);
     const auto path = wait_for_bytes(dir.path, full.size());
 
@@ -92,14 +93,16 @@ void full_block_wakes_writer_and_shutdown_drains() {
 
 void partial_block_flushes_on_schedule() {
     LogDirectory dir;
-    detail::AsyncLogger logger(dir.utf8_path(), "periodic-", 1024 * 1024, 1s);
+    vexio::util::detail::AsyncLogger logger(
+        dir.utf8_path(), "periodic-", 1024 * 1024, 1s);
     logger.append_message("partial\n");
     wait_for_bytes(dir.path, 8);
 }
 
 std::string record(unsigned producer, unsigned sequence) {
-    const auto bytes =
-        sequence % 19 == 0 ? 2 * detail::LogBlock::kCap + 37 : 1931;
+    const auto bytes = sequence % 19 == 0
+                           ? 2 * vexio::util::detail::LogBlock::kCap + 37
+                           : 1931;
     return std::format("{} {} {}\n",
                        producer,
                        sequence,
@@ -108,7 +111,7 @@ std::string record(unsigned producer, unsigned sequence) {
 
 void batches_preserve_each_producers_records() {
     LogDirectory dir;
-    detail::AsyncLogger logger(
+    vexio::util::detail::AsyncLogger logger(
         dir.utf8_path(), "ordering-", 32 * 1024 * 1024, 30s);
     constexpr unsigned producer_count = 4;
     constexpr unsigned record_count = 90;
@@ -143,14 +146,15 @@ void batches_preserve_each_producers_records() {
 
 void switching_paths_drains_replaced_loggers() {
     LogDirectory dir;
-    detail::g_log_callback = [](vexio::LogLevel, std::string_view) {};
-    set_log_threshold(vexio::LogLevel::INFO);
+    vexio::util::detail::g_log_callback = [](vexio::util::LogLevel,
+                                             std::string_view) {};
+    vexio::util::set_log_threshold(vexio::util::LogLevel::INFO);
     const auto set_path = [&](unsigned number) {
-        set_log_path(dir.utf8_path(),
-                     std::format("path-{}-", number),
-                     4 * 1024 * 1024,
-                     30s,
-                     1024);
+        vexio::util::set_log_path(dir.utf8_path(),
+                                  std::format("path-{}-", number),
+                                  4 * 1024 * 1024,
+                                  30s,
+                                  1024);
     };
     constexpr unsigned rounds = 16;
     set_path(0);
@@ -158,7 +162,7 @@ void switching_paths_drains_replaced_loggers() {
     std::jthread producer([&] {
         for (unsigned round = 0; round < rounds; ++round) {
             ready.arrive_and_wait();
-            LOG_INFO("round {}", round);
+            vexio::util::LOG_INFO("round {}", round);
         }
     });
     for (unsigned round = 0; round < rounds; ++round) {
@@ -166,7 +170,7 @@ void switching_paths_drains_replaced_loggers() {
         set_path(round + 1);
     }
     producer.join();
-    detail::g_log_file.store(nullptr);
+    vexio::util::detail::g_log_file.store(nullptr);
 
     std::set<std::string> records;
     for (const auto &entry : fs::directory_iterator(dir.path)) {

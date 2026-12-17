@@ -1,11 +1,12 @@
 #pragma once
 
-#include "vexio/async/expected.hpp"
 #include "vexio/async/loop.hpp"
+#include "vexio/util/expected.hpp"
 #include <chrono>
 #include <coroutine>
 #include <utility>
-namespace vexio {
+
+namespace vexio::async {
 namespace detail {
 template <typename Dura>
 struct TimerAwaiter {
@@ -24,12 +25,12 @@ struct TimerAwaiter {
         return task.loop->wait_for_timer(task, duration_, result_);
     }
 
-    Expected<> await_resume() noexcept {
+    util::Expected<> await_resume() noexcept {
         return result_;
     }
 
   private:
-    Expected<> result_;
+    util::Expected<> result_;
 };
 } // namespace detail
 
@@ -37,4 +38,4 @@ template <typename Rep, typename Period>
 inline auto sleep_for(std::chrono::duration<Rep, Period> duration) {
     return detail::TimerAwaiter{std::move(duration)};
 }
-} // namespace vexio
+} // namespace vexio::async

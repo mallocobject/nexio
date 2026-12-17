@@ -1,6 +1,8 @@
 #include "vexio/async/io.hpp"
 #include "vexio/async/sleep.hpp"
 #include "vexio/net/stream.hpp"
+#include "vexio/util/expected.hpp"
+#include "vexio/util/unique_fd.hpp"
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -19,12 +21,13 @@
 #include <utility>
 
 namespace {
-using vexio::Expected;
-using vexio::Loop;
-using vexio::Task;
-using vexio::detail::Address;
-using vexio::detail::Socket;
-using vexio::detail::Stream;
+using vexio::async::Loop;
+using vexio::async::Task;
+using vexio::net::Stream;
+using vexio::tcp::Address;
+using vexio::tcp::Socket;
+using vexio::util::Expected;
+using vexio::util::UniqueFd;
 using namespace std::chrono_literals;
 using namespace std::string_view_literals;
 
@@ -42,44 +45,16 @@ T require(Expected<T> result, const char *operation) {
     return std::move(result).value();
 }
 
-class Fd {
-  public:
-    explicit Fd(int fd) : fd_(fd) {
-    }
-
-    Fd(const Fd &) = delete;
-    Fd &operator=(const Fd &) = delete;
-
-    ~Fd() {
-        if (fd_ >= 0) {
-            (void)Socket::close(fd_);
-        }
-    }
-
-    int get() const {
-        return fd_;
-    }
-
-    int release() {
-        return std::exchange(fd_, -1);
-    }
-
-  private:
-    int fd_;
-};
-
-std::array<Fd, 2> socket_pair() {
+std::array<UniqueFd, 2> socket_pair() {
     int fds[2];
     check(::socketpair(
               AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds) == 0,
           "socketpair failed");
-    return {Fd{fds[0]}, Fd{fds[1]}};
+    return {UniqueFd{fds[0]}, UniqueFd{fds[1]}};
 }
 
-Stream create_stream(Fd &fd) {
-    auto stream = require(Stream::create(fd.get()), "create stream");
-    (void)fd.release();
-    return stream;
+Stream create_stream(UniqueFd &fd) {
+    return require(Stream::create(std::move(fd)), "create stream");
 }
 
 template <typename T>
@@ -91,15 +66,16 @@ template <typename T>
 Expected<T> run(Task<Expected<T>> task) {
     auto &loop = Loop::current();
     std::optional<Expected<T>> result;
-    require(vexio::spawn(loop, capture(std::move(task), result)), "spawn");
+    require(vexio::async::spawn(loop, capture(std::move(task), result)),
+            "spawn");
     require(loop.run(), "Loop::run");
     return std::move(result.value());
 }
 
-Task<> cancel_if_pending(vexio::TaskId id,
+Task<> cancel_if_pending(vexio::async::TaskId id,
                          const std::optional<Expected<>> &result,
                          bool &cancelled) {
-    require(co_await vexio::sleep_for(100ms), "stream test timer");
+    require(co_await vexio::async::sleep_for(100ms), "stream test timer");
     if (!result) {
         cancelled = Loop::current().cancel(id);
     }
@@ -108,8 +84,10 @@ Task<> cancel_if_pending(vexio::TaskId id,
 Expected<> run_with_cancellation(Task<Expected<>> task, bool &cancelled) {
     auto &loop = Loop::current();
     std::optional<Expected<>> result;
-    const auto id = require(vexio::spawn(loop, capture(std::move(task), result)), "spawn");
-    require(vexio::spawn(loop, cancel_if_pending(id, result, cancelled)), "spawn");
+    const auto id = require(
+        vexio::async::spawn(loop, capture(std::move(task), result)), "spawn");
+    require(vexio::async::spawn(loop, cancel_if_pending(id, result, cancelled)),
+            "spawn");
     require(loop.run(), "Loop::run");
     return std::move(result.value());
 }
@@ -142,12 +120,12 @@ bool fd_closed(int fd) {
 }
 
 bool was_cancelled(const Expected<> &result) {
-    return !result &&
-           result.error() == vexio::make_error_code(vexio::Error::Cancelled);
+    return !result && result.error() == vexio::util::make_error_code(
+                                            vexio::util::Error::Cancelled);
 }
 
 void test_close() {
-    check(!Stream::create(-1), "create accepted invalid fd");
+    check(!Stream::create(UniqueFd{}), "create accepted invalid fd");
     auto sockets = socket_pair();
     const int fd = sockets[0].get();
     auto stream = create_stream(sockets[0]);
@@ -156,23 +134,28 @@ void test_close() {
     const int flags = ::fcntl(fd, F_GETFL);
     check(flags >= 0 && (flags & O_NONBLOCK) != 0, "fd is blocking");
 
-    auto moved = std::move(stream);
-    require(stream.close(), "close moved-from stream");
-    check(!fd_closed(fd) && !fd_closed(duplicate),
-          "move did not transfer fd ownership");
-    require(moved.close(), "close stream");
-    check(fd_closed(fd) && fd_closed(duplicate), "close leaked an fd");
-    require(moved.close(), "repeat close");
+    {
+        auto moved = std::move(stream);
+        check(moved.read_fd == fd && moved.write_fd == duplicate &&
+                  !fd_closed(fd) && !fd_closed(duplicate),
+              "move did not transfer fd ownership");
+    }
+    check(fd_closed(fd) && fd_closed(duplicate), "destructor leaked an fd");
 }
 
-void test_shared_fd() {
+void test_two_fds() {
     auto sockets = socket_pair();
-    const int fd = sockets[0].get();
+    const int reader = sockets[0].get();
+    UniqueFd writer{::fcntl(reader, F_DUPFD_CLOEXEC, 0)};
+    const int duplicate = writer.get();
+    check(duplicate >= 0, "failed to duplicate socket");
     {
-        auto stream = require(Stream::create(fd, fd), "create with shared fd");
-        (void)sockets[0].release();
+        auto stream = Stream::create(std::move(sockets[0]), std::move(writer));
+        check(stream.read_fd == reader && stream.write_fd == duplicate,
+              "stream did not adopt both descriptors");
     }
-    check(fd_closed(fd), "destructor did not close shared fd");
+    check(fd_closed(reader) && fd_closed(duplicate),
+          "destructor did not close both descriptors");
 }
 
 void test_read_immediate() {
@@ -191,9 +174,11 @@ void test_read_wait_and_reuse() {
     auto &loop = Loop::current();
     for (const auto text : {"first"sv, "second"sv}) {
         std::optional<Expected<std::size_t>> result;
-        require(vexio::spawn(loop, capture(stream.read(), result)), "spawn");
+        require(vexio::async::spawn(loop, capture(stream.read(), result)),
+                "spawn");
         require(loop.run_once(), "Loop::run_once"); // Submit Stream::read().
-        require(loop.run_once(), "Loop::run_once"); // Let it register its fd wait.
+        require(loop.run_once(),
+                "Loop::run_once"); // Let it register its fd wait.
         const bool waited = !result;
         send_exact(sockets[1].get(), text);
         require(loop.run(), "Loop::run");
@@ -243,7 +228,7 @@ Task<> drain_exact(int fd, std::string &output) {
     std::size_t used = 0;
     while (used < output.size()) {
         const auto count =
-            require(co_await vexio::read(
+            require(co_await vexio::async::read(
                         fd, output.data() + used, output.size() - used),
                     "peer async read");
         check(count > 0, "peer got early EOF");
@@ -264,8 +249,10 @@ void test_large_write(bool vectored) {
     std::optional<Expected<>> result;
     auto &loop = Loop::current();
     auto task = vectored ? stream.write_many(parts) : stream.write(expected);
-    require(vexio::spawn(loop, capture(std::move(task), result)), "spawn");
-    require(vexio::spawn(loop, drain_exact(sockets[1].get(), output)), "spawn");
+    require(vexio::async::spawn(loop, capture(std::move(task), result)),
+            "spawn");
+    require(vexio::async::spawn(loop, drain_exact(sockets[1].get(), output)),
+            "spawn");
     require(loop.run(), "Loop::run");
     require(std::move(result.value()), "write with backpressure");
     check(output == expected && stream.write_buf.readable_bytes() == 0,
@@ -337,8 +324,10 @@ void test_half_close_flushes_pending_data() {
     std::string output(expected.size(), '\0');
     std::optional<Expected<>> result;
     auto &loop = Loop::current();
-    require(vexio::spawn(loop, capture(stream.shutdown(), result)), "spawn");
-    require(vexio::spawn(loop, drain_exact(sockets[1].get(), output)), "spawn");
+    require(vexio::async::spawn(loop, capture(stream.shutdown(), result)),
+            "spawn");
+    require(vexio::async::spawn(loop, drain_exact(sockets[1].get(), output)),
+            "spawn");
     require(loop.run(), "Loop::run");
     require(std::move(result.value()), "flush and half-close");
     check(output == expected, "peer did not receive all data before EOF");
@@ -366,18 +355,18 @@ void wait_ready(int fd, short events) {
 }
 
 void test_tcp_loopback() {
-    Fd listener{require(Socket::socket(), "create listener")};
+    UniqueFd listener{require(Socket::socket(), "create listener")};
     require(Socket::bind(listener.get(), Address{0}), "bind to loopback");
     require(Socket::listen(listener.get()), "listen");
     const auto address =
         require(Socket::get_socket_name(listener.get()), "listener address");
 
-    Fd client{require(Socket::socket(), "create client")};
+    UniqueFd client{require(Socket::socket(), "create client")};
     require(Socket::connect(client.get(), address), "connect");
     wait_ready(client.get(), POLLOUT);
     require(Socket::check_socket_error(client.get()), "complete connect");
     wait_ready(listener.get(), POLLIN);
-    Fd server{require(Socket::accept(listener.get()), "accept")};
+    UniqueFd server{require(Socket::accept(listener.get()), "accept")};
     auto stream = create_stream(server);
 
     send_exact(client.get(), "request");
@@ -391,7 +380,8 @@ void test_tcp_loopback() {
 
     std::string reply(5, '\0');
     auto &loop = Loop::current();
-    require(vexio::spawn(loop, drain_exact(client.get(), reply)), "spawn");
+    require(vexio::async::spawn(loop, drain_exact(client.get(), reply)),
+            "spawn");
     require(loop.run(), "Loop::run");
     check(reply == "reply", "bad TCP reply");
     wait_ready(client.get(), POLLIN);
@@ -408,8 +398,8 @@ int main() {
         const char *name;
         void (*run)();
     } cases[]{
-        {"create, move, close, repeated close", test_close},
-        {"shared fd and destructor", test_shared_fd},
+        {"create, move and destruction", test_close},
+        {"adopt two descriptors", test_two_fds},
         {"immediate read with embedded NUL", test_read_immediate},
         {"read after epoll wait and reuse", test_read_wait_and_reuse},
         {"orderly EOF returns zero", test_read_orderly_eof},

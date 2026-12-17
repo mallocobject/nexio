@@ -1,22 +1,24 @@
 #pragma once
 
-#include "vexio/async/expected.hpp"
 #include "vexio/async/io.hpp"
 #include "vexio/async/loop.hpp"
 #include "vexio/async/poller.hpp"
+#include "vexio/async/task.hpp"
 #include "vexio/tcp/address.hpp"
 #include "vexio/tcp/buffer.hpp"
 #include "vexio/tcp/socket.hpp"
+#include "vexio/util/expected.hpp"
+#include "vexio/util/logger.hpp"
 #include "vexio/util/noncopyable.hpp"
 #include "vexio/util/unique_fd.hpp"
 #include <cerrno>
 #include <fcntl.h>
 #include <utility>
 
-namespace vexio::detail {
+namespace vexio::net {
 
 // 非阻塞字节流，non_block 由传递者保证
-class Stream : noncopyable {
+class Stream : util::noncopyable {
   public:
     Stream(Stream &&other) noexcept
         : read_fd(std::move(other.read_fd)),
@@ -31,45 +33,46 @@ class Stream : noncopyable {
 
     ~Stream() = default;
 
-    static Expected<Stream> create(UniqueFd &&fd) {
-        UniqueFd w_fd{::fcntl(fd, F_DUPFD_CLOEXEC, 0)};
+    static util::Expected<Stream> create(util::UniqueFd &&fd) {
+        util::UniqueFd w_fd{::fcntl(fd, F_DUPFD_CLOEXEC, 0)};
         if (w_fd == -1) {
-            return Unexpected{from_errno(errno)};
+            return util::Unexpected{util::from_errno(errno)};
         }
 
         return Stream{std::move(fd), std::move(w_fd)};
     }
 
-    static Stream create(UniqueFd &&reader, UniqueFd &&writer) {
+    static Stream create(util::UniqueFd &&reader, util::UniqueFd &&writer) {
         VEXIO_ASSERT(reader >= 0 && writer >= 0, "invalid stream descriptors");
         VEXIO_ASSERT(reader != writer, "stream requires distinct descriptors");
 
         return Stream{std::move(reader), std::move(writer)};
     }
 
-    void set_local_addr(const Address &addr) {
+    void set_local_addr(const tcp::Address &addr) {
         sock_addr = addr;
     }
 
-    Task<Expected<>> shutdown() {
+    async::Task<util::Expected<>> shutdown() {
         if (write_fd < 0) {
-            co_return Expected<>{};
+            co_return util::Expected<>{};
         }
 
         co_await co_await flush();
 
-        auto result = Socket::shutdown(write_fd, SHUT_WR);
+        auto result = tcp::Socket::shutdown(write_fd, SHUT_WR);
         write_fd.reset();
 
         co_return result;
     }
 
     // 返回 0 表示对端断开，EOF
-    Task<Expected<std::size_t>> read() {
+    async::Task<util::Expected<std::size_t>> read() {
         while (true) {
             auto result = read_buf.read_fd(read_fd);
             if (!result) {
-                if (result.error() == make_error_code(Error::BrokenPipe)) {
+                if (result.error() ==
+                    util::make_error_code(util::Error::BrokenPipe)) {
                     co_return std::size_t{0};
                 }
                 co_return result;
@@ -81,7 +84,7 @@ class Stream : noncopyable {
         }
     }
 
-    Task<Expected<>> write(std::string_view data) {
+    async::Task<util::Expected<>> write(std::string_view data) {
         const char *ptr = data.data();
         size_t remaining = data.size();
 
@@ -95,7 +98,8 @@ class Stream : noncopyable {
                     continue;
                 }
                 if (n == 0) [[unlikely]] {
-                    co_return Unexpected{make_error_code(Error::BrokenPipe)};
+                    co_return util::Unexpected{
+                        util::make_error_code(util::Error::BrokenPipe)};
                 }
                 if (errno == EINTR) {
                     continue;
@@ -105,19 +109,20 @@ class Stream : noncopyable {
                     remaining = 0;
                     break;
                 }
-                co_return Unexpected{from_errno(errno)};
+                co_return util::Unexpected{util::from_errno(errno)};
             }
         } else if (!data.empty()) {
             write_buf.append(data);
         }
 
         if (write_buf.readable_bytes() == 0) {
-            co_return Expected<>{};
+            co_return util::Expected<>{};
         }
         co_return co_await flush();
     }
 
-    Task<Expected<>> write_many(std::span<const std::string_view> parts) {
+    async::Task<util::Expected<>>
+    write_many(std::span<const std::string_view> parts) {
         constexpr size_t kMaxIov = 8;
 
         if (write_buf.readable_bytes() == 0 && parts.size() <= kMaxIov) {
@@ -139,10 +144,11 @@ class Stream : noncopyable {
                 if (n > 0) {
                     done = static_cast<size_t>(n);
                 } else if (n == 0) [[unlikely]] {
-                    co_return Unexpected{make_error_code(Error::BrokenPipe)};
+                    co_return util::Unexpected{
+                        util::make_error_code(util::Error::BrokenPipe)};
                 } else if (errno != EINTR && errno != EWOULDBLOCK &&
                            errno != EAGAIN) {
-                    co_return Unexpected{from_errno(errno)};
+                    co_return util::Unexpected{util::from_errno(errno)};
                 }
             }
 
@@ -158,7 +164,7 @@ class Stream : noncopyable {
 
             // 一次 writev 全发完
             if (write_buf.readable_bytes() == 0) {
-                co_return Expected<>{};
+                co_return util::Expected<>{};
             }
         } else {
             for (const auto part : parts) {
@@ -169,21 +175,21 @@ class Stream : noncopyable {
         co_return co_await flush();
     }
 
-    UniqueFd read_fd{-1};
-    UniqueFd write_fd{-1};
+    util::UniqueFd read_fd{-1};
+    util::UniqueFd write_fd{-1};
 
-    Address sock_addr{};
+    tcp::Address sock_addr{};
 
-    Buffer read_buf{};
-    Buffer write_buf{};
+    tcp::Buffer read_buf{};
+    tcp::Buffer write_buf{};
 
   private:
-    Stream(UniqueFd &&fd1, UniqueFd &&fd2)
+    Stream(util::UniqueFd &&fd1, util::UniqueFd &&fd2)
         : read_fd(std::move(fd1)), write_fd(std::move(fd2)),
           read_awaiter_(read_fd), write_awaiter_(write_fd) {
     }
 
-    Task<Expected<>> flush() {
+    async::Task<util::Expected<>> flush() {
         while (write_buf.readable_bytes() > 0) {
             const ssize_t n =
                 ::write(write_fd, write_buf.peek(), write_buf.readable_bytes());
@@ -192,7 +198,8 @@ class Stream : noncopyable {
                 continue;
             }
             if (n == 0) [[unlikely]] {
-                co_return Unexpected{make_error_code(Error::BrokenPipe)};
+                co_return util::Unexpected{
+                    util::make_error_code(util::Error::BrokenPipe)};
             }
             if (errno == EINTR) {
                 continue;
@@ -202,13 +209,13 @@ class Stream : noncopyable {
                 co_await co_await write_awaiter_;
                 continue;
             }
-            co_return Unexpected{from_errno(errno)};
+            co_return util::Unexpected{util::from_errno(errno)};
         }
 
-        co_return Expected<>{};
+        co_return util::Expected<>{};
     }
 
-    FdAwaiter<FdRegistration::ReadEvent> read_awaiter_;
-    FdAwaiter<FdRegistration::WriteEvent> write_awaiter_;
+    async::FdAwaiter<async::FdRegistration::ReadEvent> read_awaiter_;
+    async::FdAwaiter<async::FdRegistration::WriteEvent> write_awaiter_;
 };
-} // namespace vexio::detail
+} // namespace vexio::net

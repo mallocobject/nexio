@@ -1,6 +1,6 @@
 #pragma once
 
-namespace vexio {
+namespace vexio::util {
 class noncopyable {
   public:
     noncopyable(const noncopyable &) = delete;
@@ -10,4 +10,4 @@ class noncopyable {
     noncopyable() = default;
     ~noncopyable() noexcept = default;
 };
-} // namespace vexio
+} // namespace vexio::util

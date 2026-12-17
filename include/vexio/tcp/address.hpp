@@ -1,7 +1,7 @@
 #pragma once
 
-#include "vexio/async/expected.hpp"
 #include "vexio/util/endian.hpp"
+#include "vexio/util/expected.hpp"
 #include <array>
 #include <bit>
 #include <charconv>
@@ -18,7 +18,8 @@
 #include <system_error>
 #include <utility>
 
-namespace vexio::detail {
+namespace vexio::tcp {
+namespace detail {
 // xxx.xxx.xxx.xxx -> [xxx, xxx, xxx, xxx]
 inline std::optional<std::array<std::byte, 4>>
 parse_ipv4(std::string_view text) noexcept {
@@ -58,6 +59,8 @@ parse_ipv4(std::string_view text) noexcept {
     return out;
 }
 
+} // namespace detail
+
 class Address {
   public:
     using Octets = std::array<std::byte, 4>;
@@ -66,7 +69,7 @@ class Address {
 
     constexpr Address(Octets ip, uint16_t port) noexcept
         : addr_{.sin_family = AF_INET,
-                .sin_port = host2be(port),
+                .sin_port = util::host2be(port),
                 .sin_addr = {.s_addr = std::bit_cast<std::uint32_t>(ip)},
                 .sin_zero = {}} {
     }
@@ -81,12 +84,13 @@ class Address {
                   port) {
     }
 
-    [[nodiscard]] static Expected<Address> parse(std::string_view ip,
-                                                 std::uint16_t port) noexcept {
-        if (auto parsed = parse_ipv4(ip)) {
+    [[nodiscard]] static util::Expected<Address>
+    parse(std::string_view ip, std::uint16_t port) noexcept {
+        if (auto parsed = detail::parse_ipv4(ip)) {
             return Address{*parsed, port};
         }
-        return Unexpected{make_error_code(Error::InvalidAddress)};
+        return util::Unexpected{
+            util::make_error_code(util::Error::InvalidAddress)};
     }
 
     explicit constexpr Address(const sockaddr_in &sa) noexcept : addr_(sa) {
@@ -97,7 +101,7 @@ class Address {
     }
 
     constexpr std::uint16_t port() const noexcept {
-        return be2host(addr_.sin_port);
+        return util::be2host(addr_.sin_port);
     }
 
     std::string ip() const {
@@ -127,6 +131,7 @@ class Address {
     sockaddr_in addr_{}; // 0.0.0.0:0
 };
 
+namespace detail {
 // const int rc = with_sockaddr(addr, [&](const sockaddr *sa, socklen_t len) {
 //     return ::bind(fd, sa, len);
 // });
@@ -143,12 +148,13 @@ decltype(auto) with_sockaddr(const Address &addr, Fn &&fn)
                        reinterpret_cast<const sockaddr *>(&sa),
                        static_cast<socklen_t>(sizeof(sa)));
 }
-} // namespace vexio::detail
+} // namespace detail
+} // namespace vexio::tcp
 
 template <>
-struct std::formatter<vexio::detail::Address, char>
+struct std::formatter<vexio::tcp::Address, char>
     : std::formatter<std::string, char> {
-    auto format(const vexio::detail::Address &addr,
+    auto format(const vexio::tcp::Address &addr,
                 std::format_context &ctx) const {
         return std::format_to(ctx.out(), "{}:{}", addr.ip(), addr.port());
     }

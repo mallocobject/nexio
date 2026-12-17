@@ -4,7 +4,7 @@
 #include <unistd.h>
 #include <utility>
 
-namespace vexio::detail {
+namespace vexio::util {
 class UniqueFd : noncopyable {
   public:
     explicit UniqueFd(int fd = -1) noexcept : fd_(fd) {
@@ -59,4 +59,4 @@ class UniqueFd : noncopyable {
   private:
     int fd_;
 };
-} // namespace vexio::detail
+} // namespace vexio::util

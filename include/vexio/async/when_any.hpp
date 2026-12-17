@@ -1,7 +1,7 @@
 #pragma once
 
-#include "vexio/async/expected.hpp"
 #include "vexio/async/task.hpp"
+#include "vexio/util/expected.hpp"
 #include <coroutine>
 #include <cstddef>
 #include <exception>
@@ -12,7 +12,7 @@
 #include <utility>
 #include <variant>
 
-namespace vexio {
+namespace vexio::async {
 namespace detail {
 template <typename T>
 using WhenAnyValue = typename Task<T>::result_type::value_type;
@@ -24,7 +24,8 @@ using WhenAnyAlternative = std::conditional_t<std::is_void_v<WhenAnyValue<T>>,
 } // namespace detail
 
 template <typename... Ts>
-using WhenAnyResult = Expected<std::variant<detail::WhenAnyAlternative<Ts>...>>;
+using WhenAnyResult =
+    util::Expected<std::variant<detail::WhenAnyAlternative<Ts>...>>;
 
 namespace detail {
 template <typename... Ts>
@@ -77,7 +78,8 @@ class WhenAnyAwaiter {
             std::rethrow_exception(exception_);
         }
         if (!result_) {
-            return Unexpected{make_error_code(Error::Cancelled)};
+            return util::Unexpected{
+                util::make_error_code(util::Error::Cancelled)};
         }
         return std::move(*result_);
     }
@@ -99,7 +101,7 @@ class WhenAnyAwaiter {
                                        .cancel = cancel<I>,
                                        .after_destroy = after_destroy<I>});
         if (!submitted) [[unlikely]] {
-            result_.emplace(Unexpected{submitted.error()});
+            result_.emplace(util::Unexpected{submitted.error()});
             return false;
         }
         ++remaining_;
@@ -115,8 +117,8 @@ class WhenAnyAwaiter {
     }
 
     template <std::size_t I>
-    static Expected<> collect(std::coroutine_handle<> frame,
-                              void *destination) noexcept {
+    static util::Expected<> collect(std::coroutine_handle<> frame,
+                                    void *destination) noexcept {
         auto &group = *static_cast<WhenAnyAwaiter *>(destination);
         if (!group.claim_winner(I)) {
             return {};
@@ -134,7 +136,7 @@ class WhenAnyAwaiter {
         }
         auto &result = promise.result();
         if (!result) {
-            group.result_.emplace(Unexpected{result.error()});
+            group.result_.emplace(util::Unexpected{result.error()});
         } else if constexpr (std::is_void_v<WhenAnyValue<T>>) {
             group.result_.emplace(std::in_place, std::in_place_index<I>);
         } else {
@@ -149,8 +151,8 @@ class WhenAnyAwaiter {
     static void cancel(void *destination) noexcept {
         auto &group = *static_cast<WhenAnyAwaiter *>(destination);
         if (group.claim_winner(I)) {
-            group.result_.emplace(
-                Unexpected{make_error_code(Error::Cancelled)});
+            group.result_.emplace(util::Unexpected{
+                util::make_error_code(util::Error::Cancelled)});
         }
     }
 
@@ -180,4 +182,4 @@ auto when_any(Task<Ts>... tasks)
     -> Task<typename WhenAnyResult<Ts...>::value_type> {
     co_return co_await detail::WhenAnyAwaiter<Ts...>{std::move(tasks)...};
 }
-} // namespace vexio
+} // namespace vexio::async

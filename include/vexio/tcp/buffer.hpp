@@ -1,7 +1,7 @@
 #pragma once
 
-#include "vexio/async/expected.hpp"
 #include "vexio/util/endian.hpp"
+#include "vexio/util/expected.hpp"
 #include "vexio/util/logger.hpp"
 #include "vexio/util/noncopyable.hpp"
 
@@ -21,14 +21,14 @@
 #include <utility>
 #include <vector>
 
-namespace vexio::detail {
+namespace vexio::tcp {
 
 // 字节流读缓冲区：prepend / append / retrieve 三段式布局
 //
 //   [0, rptr_)          已读空间，留给 prepend 往回填协议头
 //   [rptr_, wptr_)      可读数据
 //   [wptr_, data_.size())  可写空间
-class Buffer : noncopyable {
+class Buffer : util::noncopyable {
   public:
     static constexpr std::size_t kShrinkThreshold = 16 * 1024;
     static constexpr std::size_t kInitBufferSize = 1024;
@@ -179,29 +179,32 @@ class Buffer : noncopyable {
     template <std::integral T>
         requires(!std::same_as<T, bool>)
     void append_integer(T x) {
-        append(std::bit_cast<std::array<std::byte, sizeof(T)>>(host2be(x)));
+        append(
+            std::bit_cast<std::array<std::byte, sizeof(T)>>(util::host2be(x)));
     }
 
     template <std::integral T>
         requires(!std::same_as<T, bool>)
     void prepend_integer(T x) {
-        prepend(std::bit_cast<std::array<std::byte, sizeof(T)>>(host2be(x)));
+        prepend(
+            std::bit_cast<std::array<std::byte, sizeof(T)>>(util::host2be(x)));
     }
 
     template <std::integral T>
         requires(!std::same_as<T, bool>)
-    [[nodiscard]] Expected<T> peek_integer() const noexcept {
+    [[nodiscard]] util::Expected<T> peek_integer() const noexcept {
         if (readable_bytes() < sizeof(T)) [[unlikely]] {
-            return Unexpected{make_error_code(Error::InsufficientData)};
+            return util::Unexpected{
+                util::make_error_code(util::Error::InsufficientData)};
         }
         std::array<std::byte, sizeof(T)> raw{};
         std::ranges::copy(readable().first(sizeof(T)), raw.begin());
-        return be2host(std::bit_cast<T>(raw));
+        return util::be2host(std::bit_cast<T>(raw));
     }
 
     template <std::integral T>
         requires(!std::same_as<T, bool>)
-    [[nodiscard]] Expected<T> retrieve_integer() noexcept {
+    [[nodiscard]] util::Expected<T> retrieve_integer() noexcept {
         auto result = peek_integer<T>();
         if (result) {
             retrieve(sizeof(T));
@@ -230,7 +233,7 @@ class Buffer : noncopyable {
 
     // ------------------------------- 读取 --------------------------------
 
-    [[nodiscard]] Expected<std::size_t> read_fd(int fd) {
+    [[nodiscard]] util::Expected<std::size_t> read_fd(int fd) {
         // readv 的第二个 iovec 指向这里，用来一次性把内核缓冲读空
         thread_local std::array<std::byte, 65536> extra_buf{};
 
@@ -248,11 +251,12 @@ class Buffer : noncopyable {
             if (errno == EWOULDBLOCK || errno == EAGAIN) {
                 return 0;
             }
-            return Unexpected{from_errno(errno)};
+            return util::Unexpected{util::from_errno(errno)};
         }
 
         if (n == 0) {
-            return Unexpected{make_error_code(Error::BrokenPipe)};
+            return util::Unexpected{
+                util::make_error_code(util::Error::BrokenPipe)};
         }
 
         const auto total = static_cast<std::size_t>(n);
@@ -291,4 +295,4 @@ class Buffer : noncopyable {
     std::size_t rptr_{kPrependSize};
     std::size_t wptr_{kPrependSize};
 };
-} // namespace vexio::detail
+} // namespace vexio::tcp

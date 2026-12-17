@@ -1,5 +1,6 @@
 #include "vexio/async/io.hpp"
 #include "vexio/async/loop.hpp"
+#include "vexio/util/expected.hpp"
 #include <chrono>
 #include <cstdio>
 #include <sys/socket.h>
@@ -8,9 +9,9 @@
 
 using namespace std::chrono_literals;
 
-vexio::Task<>
-reader(int fd, char *buf, size_t n, vexio::Expected<size_t> &result) {
-    result = co_await vexio::read(fd, buf, n);
+vexio::async::Task<>
+reader(int fd, char *buf, size_t n, vexio::util::Expected<size_t> &result) {
+    result = co_await vexio::async::read(fd, buf, n);
 }
 
 int main() {
@@ -21,10 +22,10 @@ int main() {
     }
 
     char buf[128]{};
-    vexio::Expected<size_t> result;
-    auto &loop = vexio::Loop::current();
-    if (auto submitted =
-            vexio::spawn(loop, reader(sv[0], buf, sizeof(buf) - 1, result));
+    vexio::util::Expected<size_t> result;
+    auto &loop = vexio::async::Loop::current();
+    if (auto submitted = vexio::async::spawn(
+            loop, reader(sv[0], buf, sizeof(buf) - 1, result));
         !submitted) {
         std::fprintf(
             stderr, "spawn: %s\n", submitted.error().message().c_str());
@@ -33,14 +34,14 @@ int main() {
         return 1;
     }
 
-    vexio::Expected<> writer_result;
+    vexio::util::Expected<> writer_result;
     auto th = std::thread{[&]() {
         std::this_thread::sleep_for(3s);
-        auto &writer_loop = vexio::Loop::current();
-        auto submitted =
-            vexio::spawn(writer_loop, vexio::write(sv[1], "hello vexio!", 12));
+        auto &writer_loop = vexio::async::Loop::current();
+        auto submitted = vexio::async::spawn(
+            writer_loop, vexio::async::write(sv[1], "hello vexio!", 12));
         writer_result = submitted ? writer_loop.run()
-                                  : vexio::Unexpected{submitted.error()};
+                                  : vexio::util::Unexpected{submitted.error()};
         if (!writer_result) {
             ::shutdown(sv[1], SHUT_WR);
         }

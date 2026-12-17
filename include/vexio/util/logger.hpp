@@ -11,6 +11,7 @@
 #include <chrono>
 #include <concepts>
 #include <condition_variable>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -34,28 +35,33 @@
 #include <vector>
 
 #ifdef _WIN32
-#define FWRITE_UNLOCKED _fwrite_nolock
+#define VEXIO_DETAIL_FWRITE_UNLOCKED _fwrite_nolock
 #else
-#define FWRITE_UNLOCKED fwrite_unlocked
+#define VEXIO_DETAIL_FWRITE_UNLOCKED fwrite_unlocked
 #endif
 
 #if defined(ERROR)
 #undef ERROR
 #endif
 
-#define _FOREACH_LOG_LEVEL(f)                                                  \
+#define VEXIO_DETAIL_FOREACH_LOG_LEVEL(f)                                      \
     f(TRACE) f(DEBUG) f(INFO) f(WARN) f(ERROR) f(FATAL)
 
-namespace vexio {
+namespace vexio::util {
 enum class LogLevel : std::uint8_t {
-#define _FUNCTION(name) name,
-    _FOREACH_LOG_LEVEL(_FUNCTION)
-#undef _FUNCTION
+#define VEXIO_DETAIL_LOG_FUNCTION(name) name,
+    VEXIO_DETAIL_FOREACH_LOG_LEVEL(VEXIO_DETAIL_LOG_FUNCTION)
+#undef VEXIO_DETAIL_LOG_FUNCTION
 };
-} // namespace vexio
 
 namespace detail {
-using ::vexio::LogLevel;
+inline void debug_break() noexcept {
+#if defined(_MSC_VER)
+    __debugbreak();
+#elif defined(__GNUC__)
+    std::raise(SIGTRAP);
+#endif
+}
 
 struct LogBlock {
     inline constexpr static size_t kCap = 64 * 1024;
@@ -146,7 +152,7 @@ inline void FileAppender::append(const char *data, size_t len) {
         return;
     }
 
-    const size_t written = FWRITE_UNLOCKED(data, 1, len, file_);
+    const size_t written = VEXIO_DETAIL_FWRITE_UNLOCKED(data, 1, len, file_);
 
     if (written != len) {
         if (ferror(file_)) {
@@ -505,21 +511,21 @@ inline constexpr const char
 
 inline constexpr std::string_view log_level_to_string(LogLevel lv) {
     switch (lv) {
-#define _FUNCTION(name)                                                        \
+#define VEXIO_DETAIL_LOG_FUNCTION(name)                                        \
     case LogLevel::name:                                                       \
         return #name;
-        _FOREACH_LOG_LEVEL(_FUNCTION)
-#undef _FUNCTION
+        VEXIO_DETAIL_FOREACH_LOG_LEVEL(VEXIO_DETAIL_LOG_FUNCTION)
+#undef VEXIO_DETAIL_LOG_FUNCTION
     }
     return "UNKNOWN";
 }
 
 inline constexpr LogLevel log_level_from_string(std::string_view lv) {
-#define _FUNCTION(name)                                                        \
+#define VEXIO_DETAIL_LOG_FUNCTION(name)                                        \
     if (lv == #name)                                                           \
         return LogLevel::name;
-    _FOREACH_LOG_LEVEL(_FUNCTION)
-#undef _FUNCTION
+    VEXIO_DETAIL_FOREACH_LOG_LEVEL(VEXIO_DETAIL_LOG_FUNCTION)
+#undef VEXIO_DETAIL_LOG_FUNCTION
 
     return LogLevel::INFO;
 }
@@ -703,28 +709,24 @@ inline void set_log_path(const std::string &dir,
     detail::g_log_file.store(std::move(logger), std::memory_order_release);
 }
 
-inline void set_log_threshold(vexio::LogLevel lv) {
+inline void set_log_threshold(LogLevel lv) {
     detail::g_log_threshold.store(lv, std::memory_order_relaxed);
 }
 
-#define _FUNCTION(name)                                                        \
+#define VEXIO_DETAIL_LOG_FUNCTION(name)                                        \
     template <typename... Args>                                                \
     constexpr void LOG_##name(                                                 \
         detail::WithSourceLocation<std::format_string<Args...>> fmt,           \
         Args &&...args) {                                                      \
-        return detail::log_fmt(vexio::LogLevel::name,                          \
-                               std::move(fmt),                                 \
-                               std::forward<Args>(args)...);                   \
+        return detail::log_fmt(                                                \
+            LogLevel::name, std::move(fmt), std::forward<Args>(args)...);      \
     }
-_FOREACH_LOG_LEVEL(_FUNCTION)
-#undef _FUNCTION
+VEXIO_DETAIL_FOREACH_LOG_LEVEL(VEXIO_DETAIL_LOG_FUNCTION)
+#undef VEXIO_DETAIL_LOG_FUNCTION
 
-#if defined(_MSC_VER)
-#define DEBUG_BREAK() __debugbreak()
-#elif defined(__GNUC__)
-#include <csignal>
-#define DEBUG_BREAK() raise(SIGTRAP)
-#endif
+#undef VEXIO_DETAIL_FOREACH_LOG_LEVEL
+#undef VEXIO_DETAIL_FWRITE_UNLOCKED
+} // namespace vexio::util
 
 #if defined(NDEBUG)
 
@@ -735,8 +737,8 @@ _FOREACH_LOG_LEVEL(_FUNCTION)
 #define VEXIO_ASSERT(x, ...)                                                   \
     do {                                                                       \
         if (!(x)) [[unlikely]] {                                               \
-            LOG_ERROR("Assertion Failed: {}", __VA_ARGS__);                    \
-            DEBUG_BREAK();                                                     \
+            ::vexio::util::LOG_ERROR("Assertion Failed: {}", __VA_ARGS__);     \
+            ::vexio::util::detail::debug_break();                              \
             std::abort();                                                      \
         }                                                                      \
     } while (false)

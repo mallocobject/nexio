@@ -1,9 +1,9 @@
 #pragma once
 
-#include "vexio/async/expected.hpp"
 #include "vexio/async/loop.hpp"
 #include "vexio/async/poller.hpp"
 #include "vexio/async/task.hpp"
+#include "vexio/util/expected.hpp"
 #include <cerrno>
 #include <coroutine>
 #include <cstddef>
@@ -11,7 +11,8 @@
 #include <stop_token>
 #include <sys/types.h>
 #include <unistd.h>
-namespace vexio {
+
+namespace vexio::async {
 namespace detail {
 struct CurrentStopToken {
     bool await_ready() const noexcept {
@@ -31,6 +32,7 @@ struct CurrentStopToken {
   private:
     std::stop_token token_;
 };
+} // namespace detail
 
 template <std::uint32_t EventType>
 struct FdAwaiter {
@@ -49,26 +51,26 @@ struct FdAwaiter {
         const auto &task = handle.promise();
         return task.loop->wait_for_fd(
             task,
-            FdRegistration{fd_, WaitId::null, EventType | EPOLLONESHOT},
+            FdRegistration{.fd_ = fd_, .flags_ = EventType | EPOLLONESHOT},
             result_);
     }
 
-    Expected<> await_resume() noexcept {
+    util::Expected<> await_resume() noexcept {
         return result_;
     }
 
   private:
     int fd_;
-    Expected<> result_;
+    util::Expected<> result_;
 };
-} // namespace detail
 
-inline Task<Expected<size_t>> read(int fd, void *buf, size_t nbytes) {
+inline Task<util::Expected<size_t>> read(int fd, void *buf, size_t nbytes) {
     const auto token = co_await detail::CurrentStopToken{};
     for (;;) {
-        co_awaits detail::FdAwaiter<detail::FdRegistration::ReadEvent>{fd};
+        co_awaits FdAwaiter<FdRegistration::ReadEvent>{fd};
         if (token.stop_requested()) {
-            co_return Unexpected{make_error_code(Error::Cancelled)};
+            co_return util::Unexpected{
+                util::make_error_code(util::Error::Cancelled)};
         }
 
         const ssize_t n = ::read(fd, buf, nbytes);
@@ -77,19 +79,21 @@ inline Task<Expected<size_t>> read(int fd, void *buf, size_t nbytes) {
         }
 
         if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
-            co_return Unexpected{detail::from_errno(errno)};
+            co_return util::Unexpected{util::from_errno(errno)};
         }
     }
 }
 
-inline Task<Expected<size_t>> write(int fd, const void *buf, size_t nbytes) {
+inline Task<util::Expected<size_t>>
+write(int fd, const void *buf, size_t nbytes) {
     const auto token = co_await detail::CurrentStopToken{};
     const char *data = reinterpret_cast<const char *>(buf);
     size_t written = 0;
 
     while (written < nbytes) {
         if (token.stop_requested()) {
-            co_return Unexpected{make_error_code(Error::Cancelled)};
+            co_return util::Unexpected{
+                util::make_error_code(util::Error::Cancelled)};
         }
         const ssize_t n = ::write(fd, data + written, nbytes - written);
 
@@ -99,7 +103,7 @@ inline Task<Expected<size_t>> write(int fd, const void *buf, size_t nbytes) {
         }
 
         if (n == 0) {
-            co_return Unexpected{detail::from_errno(EIO)};
+            co_return util::Unexpected{util::from_errno(EIO)};
         }
 
         if (errno == EINTR) {
@@ -107,12 +111,12 @@ inline Task<Expected<size_t>> write(int fd, const void *buf, size_t nbytes) {
         }
 
         if (errno != EAGAIN && errno != EWOULDBLOCK) {
-            co_return Unexpected{detail::from_errno(errno)};
+            co_return util::Unexpected{util::from_errno(errno)};
         }
 
-        co_awaits detail::FdAwaiter<detail::FdRegistration::WriteEvent>{fd};
+        co_awaits FdAwaiter<FdRegistration::WriteEvent>{fd};
     }
 
     co_return written;
 }
-} // namespace vexio
+} // namespace vexio::async

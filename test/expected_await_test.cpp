@@ -1,4 +1,5 @@
 #include "vexio/async/sleep.hpp"
+#include "vexio/util/expected.hpp"
 #include "vexio/vexio.hpp"
 #include <chrono>
 #include <concepts>
@@ -14,11 +15,13 @@
 using namespace std::chrono_literals;
 
 namespace {
+static_assert(std::same_as<vexio::async::Task<int>::result_type,
+                           vexio::util::Expected<int>>);
 static_assert(
-    std::same_as<vexio::Task<int>::result_type, vexio::Expected<int>>);
-static_assert(std::same_as<vexio::Task<>::result_type, vexio::Expected<>>);
-static_assert(std::same_as<vexio::Task<vexio::Expected<int>>::result_type,
-                           vexio::Expected<int>>);
+    std::same_as<vexio::async::Task<>::result_type, vexio::util::Expected<>>);
+static_assert(
+    std::same_as<vexio::async::Task<vexio::util::Expected<int>>::result_type,
+                 vexio::util::Expected<int>>);
 
 void check(bool condition, const char *message) {
     if (!condition) {
@@ -39,50 +42,50 @@ struct BranchState {
     bool destroyed{false};
 };
 
-vexio::Task<vexio::Expected<>> await_ready_values(bool &finished) {
-    vexio::Expected<int> value{7};
+vexio::async::Task<vexio::util::Expected<>> await_ready_values(bool &finished) {
+    vexio::util::Expected<int> value{7};
     auto &reference = co_await value;
     reference = 9;
     const auto &const_reference = co_await std::as_const(value);
     check(&reference == &const_reference && const_reference == 9,
           "co_await did not preserve the Expected lvalue");
-    co_await vexio::Expected<>{};
+    co_await vexio::util::Expected<>{};
     finished = true;
-    co_return vexio::Expected<>{};
+    co_return vexio::util::Expected<>{};
 }
 
-vexio::Task<std::unique_ptr<int>> make_value() {
+vexio::async::Task<std::unique_ptr<int>> make_value() {
     co_return std::make_unique<int>(42);
 }
 
-vexio::Task<int> await_child_value() {
+vexio::async::Task<int> await_child_value() {
     auto value = co_awaits make_value();
     co_return *value;
 }
 
-vexio::Task<int> fail(BranchState &state, std::error_code error) {
+vexio::async::Task<int> fail(BranchState &state, std::error_code error) {
     const FrameGuard guard{state.destroyed};
-    co_await vexio::Expected<>{vexio::Unexpected{error}};
+    co_await vexio::util::Expected<>{vexio::util::Unexpected{error}};
     state.continued = true;
     co_return 0;
 }
 
-vexio::Task<int> return_failure(std::error_code error) {
-    co_return vexio::Unexpected{error};
+vexio::async::Task<int> return_failure(std::error_code error) {
+    co_return vexio::util::Unexpected{error};
 }
 
-vexio::Task<> throw_in_task(bool &destroyed) {
+vexio::async::Task<> throw_in_task(bool &destroyed) {
     const FrameGuard guard{destroyed};
     throw std::runtime_error("task exception");
     co_return;
 }
 
-vexio::Task<int> forward_exception(bool &destroyed) {
+vexio::async::Task<int> forward_exception(bool &destroyed) {
     co_awaits throw_in_task(destroyed);
     co_return 0;
 }
 
-vexio::Task<> check_child_exception() {
+vexio::async::Task<> check_child_exception() {
     bool destroyed = false;
     try {
         (void)co_await forward_exception(destroyed);
@@ -100,9 +103,9 @@ void test_detached_exception() {
     const auto child = ::fork();
     check(child >= 0, "fork failed");
     if (child == 0) {
-        auto &loop = vexio::Loop::current();
+        auto &loop = vexio::async::Loop::current();
         bool destroyed = false;
-        if (!vexio::spawn(loop, throw_in_task(destroyed))) {
+        if (!vexio::async::spawn(loop, throw_in_task(destroyed))) {
             ::_exit(1);
         }
         std::set_terminate([] { ::_exit(86); });
@@ -119,12 +122,12 @@ void test_detached_exception() {
           "detached exception did not invoke std::terminate");
 }
 
-void test_detached_errors(vexio::Loop &loop) {
+void test_detached_errors(vexio::async::Loop &loop) {
     bool continued = false;
     auto error = std::make_error_code(std::errc::permission_denied);
-    check(vexio::spawn(loop, return_failure(error)).has_value(),
+    check(vexio::async::spawn(loop, return_failure(error)).has_value(),
           "fallible task submission failed");
-    check(vexio::spawn(loop, await_ready_values(continued)).has_value(),
+    check(vexio::async::spawn(loop, await_ready_values(continued)).has_value(),
           "second submission failed");
     auto result = loop.run();
     check(!result && result.error() == error && !loop.is_running() &&
@@ -134,20 +137,22 @@ void test_detached_errors(vexio::Loop &loop) {
           "failed task lost the rest of the ready queue");
 }
 
-vexio::Task<> forward_failure(BranchState &parent, vexio::Task<int> child) {
+vexio::async::Task<> forward_failure(BranchState &parent,
+                                     vexio::async::Task<int> child) {
     const FrameGuard guard{parent.destroyed};
     (void)co_await co_await std::move(child);
     parent.continued = true;
 }
 
-vexio::Task<vexio::Expected<>> wait_indefinitely(BranchState &state) {
+vexio::async::Task<vexio::util::Expected<>>
+wait_indefinitely(BranchState &state) {
     const FrameGuard guard{state.destroyed};
-    co_await co_await vexio::sleep_for(1h);
+    co_await co_await vexio::async::sleep_for(1h);
     state.continued = true;
-    co_return vexio::Expected<>{};
+    co_return vexio::util::Expected<>{};
 }
 
-vexio::Task<> test_short_circuit() {
+vexio::async::Task<> test_short_circuit() {
     const auto value = co_await await_child_value();
     check(value && *value == 42, "double co_await lost a move-only result");
 
@@ -171,8 +176,8 @@ vexio::Task<> test_short_circuit() {
 
     BranchState winner;
     BranchState loser;
-    const auto race =
-        co_await vexio::when_any(wait_indefinitely(loser), fail(winner, error));
+    const auto race = co_await vexio::async::when_any(wait_indefinitely(loser),
+                                                      fail(winner, error));
     check(!race && race.error() == error && !winner.continued,
           "when_any did not collect the short-circuited winner's error");
     check(winner.destroyed && loser.destroyed && !loser.continued,
@@ -182,15 +187,16 @@ vexio::Task<> test_short_circuit() {
 
 int main() {
     test_detached_exception();
-    auto &loop = vexio::Loop::current();
+    auto &loop = vexio::async::Loop::current();
     bool finished = false;
-    check(vexio::spawn(loop, await_ready_values(finished)).has_value(),
+    check(vexio::async::spawn(loop, await_ready_values(finished)).has_value(),
           "spawn failed");
     check(loop.run_once().has_value(), "Loop::run_once failed");
     check(finished, "awaiting a successful Expected suspended the task");
     test_detached_errors(loop);
-    check(vexio::spawn(loop, check_child_exception()).has_value(),
+    check(vexio::async::spawn(loop, check_child_exception()).has_value(),
           "spawn failed");
-    check(vexio::spawn(loop, test_short_circuit()).has_value(), "spawn failed");
+    check(vexio::async::spawn(loop, test_short_circuit()).has_value(),
+          "spawn failed");
     check(loop.run().has_value(), "Loop::run failed");
 }

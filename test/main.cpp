@@ -1,5 +1,6 @@
 #include "catch_amalgamated.hpp"
 #include "vexio/async/task.hpp"
+#include "vexio/util/expected.hpp"
 #include "vexio/util/logger.hpp"
 #include "vexio/util/noncopyable.hpp"
 #include <iostream>
@@ -9,18 +10,19 @@
 using namespace std::chrono_literals;
 
 TEST_CASE() {
-    // set_log_path(LOG_PATH, "vexio", 100 * 1000 * 1000, 3s, 1024);
-    set_log_threshold(vexio::LogLevel::TRACE);
+    // vexio::util::set_log_path(LOG_PATH, "vexio", 100 * 1000 * 1000, 3s,
+    // 1024);
+    vexio::util::set_log_threshold(vexio::util::LogLevel::TRACE);
 
-    LOG_TRACE("hello world");
-    LOG_DEBUG("hello world");
-    LOG_INFO("hello world");
-    LOG_WARN("hello world");
-    LOG_ERROR("hello world");
-    LOG_FATAL("hello world");
+    vexio::util::LOG_TRACE("hello world");
+    vexio::util::LOG_DEBUG("hello world");
+    vexio::util::LOG_INFO("hello world");
+    vexio::util::LOG_WARN("hello world");
+    vexio::util::LOG_ERROR("hello world");
+    vexio::util::LOG_FATAL("hello world");
 }
 
-class Task : vexio::noncopyable {
+class Task : vexio::util::noncopyable {
   public:
     Task() = default;
     ~Task() = default;
@@ -38,16 +40,18 @@ TEST_CASE() {
 }
 
 TEST_CASE() {
-    vexio::detail::TaskPromise<int> tp;
+    vexio::async::Task<int>::promise_type tp;
 
     tp.return_value(65);
     CHECK(tp.result() == 65);
 
-    vexio::detail::TaskPromise<> tp2;
+    vexio::async::Task<>::promise_type tp2;
 
     tp2.return_void();
-    tp2.result();
+    CHECK(tp2.result().has_value());
 
-    STATIC_CHECK(std::is_lvalue_reference_v<decltype(tp.result())>);
-    STATIC_CHECK(std::is_rvalue_reference_v<decltype(std::move(tp).result())>);
+    STATIC_CHECK(
+        std::is_same_v<decltype(tp.result()), vexio::util::Expected<int> &>);
+    STATIC_CHECK(
+        std::is_same_v<decltype(tp2.result()), vexio::util::Expected<> &>);
 }
