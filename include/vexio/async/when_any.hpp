@@ -1,5 +1,6 @@
 #pragma once
 
+#include "vexio/async/awaitable.hpp"
 #include "vexio/async/task.hpp"
 #include "vexio/util/expected.hpp"
 #include <coroutine>
@@ -14,6 +15,19 @@
 
 namespace vexio::async {
 namespace detail {
+template <typename A>
+concept WhenAnyInput = Awaitable<A, TaskPromise<AwaitValue<A>>>;
+
+template <typename T>
+Task<T> as_task(Task<T> task) {
+    return task;
+}
+
+template <WhenAnyInput A>
+auto as_task(A awaitable) -> Task<AwaitValue<A>> {
+    co_return co_await std::move(awaitable);
+}
+
 template <typename T>
 using WhenAnyValue = typename Task<T>::result_type::value_type;
 
@@ -32,7 +46,7 @@ template <typename... Ts>
 class WhenAnyAwaiter {
     using Result = WhenAnyResult<Ts...>;
 
-    struct ForwardStop {
+    struct GroupStopCallback {
         std::stop_source source;
 
         void operator()() noexcept {
@@ -41,7 +55,8 @@ class WhenAnyAwaiter {
     };
 
   public:
-    explicit WhenAnyAwaiter(Task<Ts> &&...tasks) : tasks_(std::move(tasks)...) {
+    explicit WhenAnyAwaiter(std::tuple<Task<Ts>...> &&tasks)
+        : tasks_(std::move(tasks)) {
     }
 
     bool await_ready() const noexcept {
@@ -49,23 +64,15 @@ class WhenAnyAwaiter {
     }
 
     template <typename Promise>
-    bool await_suspend(std::coroutine_handle<Promise> caller) {
+    bool await_suspend(std::coroutine_handle<Promise> caller) noexcept {
         const auto &parent = caller.promise();
         parent_id_ = parent.id;
         if (parent.token.stop_requested()) {
             return false;
         }
-        upstream_stop_.emplace(parent.token, ForwardStop{stop_source_});
+        upstream_stop_.emplace(parent.token, GroupStopCallback{stop_source_});
 
-        try {
-            if (!submit_children(*parent.loop,
-                                 std::index_sequence_for<Ts...>{})) {
-                stop_source_.request_stop();
-            }
-        } catch (...) {
-            // Already submitted branches still reference this awaiter.
-            // Defer propagation until their completion callbacks have run.
-            exception_ = std::current_exception();
+        if (!submit_children(*parent.loop, std::index_sequence_for<Ts...>{})) {
             stop_source_.request_stop();
         }
 
@@ -167,19 +174,34 @@ class WhenAnyAwaiter {
 
     std::tuple<Task<Ts>...> tasks_;
     std::stop_source stop_source_;
-    std::optional<std::stop_callback<ForwardStop>> upstream_stop_;
+    std::optional<std::stop_callback<GroupStopCallback>> upstream_stop_;
     TaskId parent_id_{TaskId::null};
     std::size_t remaining_{0};
     std::optional<std::size_t> winner_;
     std::optional<Result> result_;
     std::exception_ptr exception_;
 };
+
+// 等待前只移动分支。提交后回调持有 Awaiter 的地址，等待状态必须留在原处。
+template <typename... Ts>
+struct [[nodiscard]] WhenAnyAwaitable {
+    std::tuple<Task<Ts>...> tasks;
+
+    auto operator co_await() && {
+        return WhenAnyAwaiter<Ts...>{std::move(tasks)};
+    }
+};
 } // namespace detail
 
 template <typename... Ts>
     requires(sizeof...(Ts) > 0)
-auto when_any(Task<Ts>... tasks)
-    -> Task<typename WhenAnyResult<Ts...>::value_type> {
-    co_return co_await detail::WhenAnyAwaiter<Ts...>{std::move(tasks)...};
+auto when_any(Task<Ts>... tasks) {
+    return detail::WhenAnyAwaitable<Ts...>{{std::move(tasks)...}};
+}
+
+template <detail::WhenAnyInput... As>
+    requires(sizeof...(As) > 0)
+auto when_any(As... args) {
+    return async::when_any(detail::as_task(std::move(args))...);
 }
 } // namespace vexio::async

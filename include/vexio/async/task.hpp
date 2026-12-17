@@ -9,7 +9,6 @@
 #include <exception>
 #include <optional>
 #include <stop_token>
-#include <system_error>
 #include <type_traits>
 #include <utility>
 
@@ -42,7 +41,7 @@ template <typename T>
 struct TaskReturn {
     std::optional<TaskResult<T>> value_;
 
-    template <typename U>
+    template <typename U = TaskResult<T>>
         requires std::is_constructible_v<TaskResult<T>, U>
     void return_value(U &&value) {
         value_.emplace(std::forward<U>(value));

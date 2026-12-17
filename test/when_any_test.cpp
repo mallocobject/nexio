@@ -1,8 +1,11 @@
+#include "vexio/async/awaitable.hpp"
 #include "vexio/async/io.hpp"
 #include "vexio/async/sleep.hpp"
 #include "vexio/util/expected.hpp"
 #include "vexio/vexio.hpp"
 #include <chrono>
+#include <concepts>
+#include <coroutine>
 #include <memory>
 #include <stdexcept>
 #include <stop_token>
@@ -15,6 +18,44 @@
 using namespace std::chrono_literals;
 
 namespace {
+namespace async = vexio::async;
+
+struct MissingSuspend {
+    bool await_ready();
+    void await_resume();
+};
+
+struct InvalidSuspend : MissingSuspend {
+    int await_suspend(std::coroutine_handle<>);
+};
+
+struct TypedAwaiter {
+    struct Ready {
+        explicit operator bool() const;
+    };
+    Ready await_ready() &;
+    std::coroutine_handle<> await_suspend(std::coroutine_handle<int>);
+    const int &await_resume() &;
+};
+
+struct FreeAwaitable {};
+
+std::suspend_never operator co_await(FreeAwaitable &&) {
+    return {};
+}
+
+static_assert(!async::Awaiter<MissingSuspend>);
+static_assert(!async::Awaiter<InvalidSuspend>);
+static_assert(async::Awaiter<TypedAwaiter, int>);
+static_assert(!async::Awaiter<TypedAwaiter>);
+static_assert(std::same_as<async::AwaitValue<TypedAwaiter>, int>);
+static_assert(async::Awaitable<FreeAwaitable>);
+static_assert(async::Awaitable<async::Task<int>>);
+static_assert(!async::Awaitable<async::Task<int> &>);
+static_assert(async::Awaitable<decltype(async::sleep_for(1ms))>);
+static_assert(std::same_as<async::AwaitValue<decltype(async::sleep_for(1ms))>,
+                           vexio::util::Expected<>>);
+
 void check(bool condition, const char *message) {
     if (!condition) {
         throw std::runtime_error(message);
@@ -97,6 +138,60 @@ vexio::async::Task<> test_timer_wins(int read_fd, int write_fd) {
           "caller could not reuse the fd after when_any returned");
 }
 
+async::Task<> test_mixed_awaitables(int read_fd, int write_fd) {
+    char byte{};
+    auto race =
+        async::when_any(async::read(read_fd, &byte, 1), async::sleep_for(1ms));
+    using Result =
+        vexio::util::Expected<std::variant<std::size_t, std::monostate>>;
+    static_assert(std::same_as<async::AwaitValue<decltype(race)>, Result>);
+    auto timeout = co_await std::move(race);
+    check(timeout && timeout->index() == 1, "direct timer did not win");
+
+    check(::write(write_fd, "x", 1) == 1, "socket write failed");
+    auto read = co_await async::when_any(async::sleep_for(1h),
+                                         async::read(read_fd, &byte, 1));
+    check(read && read->index() == 1 && std::get<1>(*read) == 1 && byte == 'x',
+          "read did not win after cancelling the previous fd wait");
+
+    auto ready =
+        co_await async::when_any(FreeAwaitable{}, async::sleep_for(1h));
+    check(ready && ready->index() == 0, "free operator co_await failed");
+}
+
+async::Task<> test_nested_winner() {
+    bool started = false;
+    bool destroyed = false;
+    auto inner = async::when_any(async::sleep_for(1h),
+                                 immediate(42, started, FrameGuard{destroyed}));
+    static_assert(std::move_constructible<decltype(inner)>);
+    static_assert(!std::move_constructible<
+                  decltype(std::move(inner).operator co_await())>);
+
+    auto outer =
+        async::when_any(async::when_any(async::sleep_for(1h), std::move(inner)),
+                        async::sleep_for(1h));
+    check(!started, "nested when_any started before co_await");
+    auto result = co_await std::move(outer);
+    check(result && result->index() == 0 && std::get<0>(*result).index() == 1,
+          "wrong winning branch in nested when_any");
+    const auto &winner = std::get<1>(std::get<0>(*result));
+    check(winner.index() == 1 && *std::get<1>(winner) == 42 && destroyed,
+          "nested move-only result or frame cleanup failed");
+}
+
+async::Task<> test_outer_timeout() {
+    bool first_destroyed = false;
+    bool second_destroyed = false;
+    auto result = co_await async::when_any(
+        async::when_any(delay(1h, FrameGuard{first_destroyed}),
+                        delay(1h, FrameGuard{second_destroyed})),
+        async::sleep_for(1ms));
+    check(result && result->index() == 1, "outer timer did not win");
+    check(first_destroyed && second_destroyed,
+          "outer timeout returned before nested branches were destroyed");
+}
+
 vexio::async::Task<vexio::util::Expected<int>> return_error() {
     co_return vexio::util::Unexpected{
         vexio::util::make_error_code(vexio::util::Error::Timeout)};
@@ -174,6 +269,20 @@ vexio::async::Task<> observe_parent_stop() {
     check(first_destroyed && second_destroyed,
           "parent stop returned with outstanding branches");
 }
+
+async::Task<> observe_nested_stop() {
+    bool inner_destroyed = false;
+    bool outer_destroyed = false;
+    auto result = co_await async::when_any(
+        async::when_any(delay(1h, FrameGuard{inner_destroyed}),
+                        async::sleep_for(1h)),
+        delay(1h, FrameGuard{outer_destroyed}));
+    check(!result && result.error() == vexio::util::make_error_code(
+                                           vexio::util::Error::Cancelled),
+          "parent stop did not cancel the nested group");
+    check(inner_destroyed && outer_destroyed,
+          "parent stop returned before nested branches were destroyed");
+}
 } // namespace
 
 int main() {
@@ -191,6 +300,8 @@ int main() {
           "spawn failed");
     check(vexio::async::spawn(loop, test_partial_submission()).has_value(),
           "spawn failed");
+    check(async::spawn(loop, test_nested_winner()).has_value(), "spawn failed");
+    check(async::spawn(loop, test_outer_timeout()).has_value(), "spawn failed");
     check(loop.run().has_value(), "Loop::run failed");
 
     int fds[2];
@@ -200,6 +311,9 @@ int main() {
         vexio::async::spawn(loop, test_timer_wins(fds[0], fds[1])).has_value(),
         "spawn failed");
     check(loop.run().has_value(), "Loop::run failed");
+    check(async::spawn(loop, test_mixed_awaitables(fds[0], fds[1])).has_value(),
+          "spawn failed");
+    check(loop.run().has_value() && loop.empty(), "mixed race did not finish");
     ::close(fds[0]);
     ::close(fds[1]);
 
@@ -207,12 +321,19 @@ int main() {
     check(vexio::async::spawn(loop, observe_parent_stop(), source.get_token())
               .has_value(),
           "spawn failed");
-    check(loop.run_once().has_value(),
-          "Loop::run_once failed"); // Start the parent.
-    check(loop.run_once().has_value(),
-          "Loop::run_once failed"); // Submit the branches.
-    check(loop.run_once().has_value(),
-          "Loop::run_once failed"); // Register the timers.
+    check(loop.run_once().has_value(), "could not submit branches");
+    check(loop.run_once().has_value(), "could not register timers");
     check(source.request_stop(), "could not request parent stop");
     check(loop.run().has_value(), "Loop::run failed");
+
+    std::stop_source nested_source;
+    check(async::spawn(loop, observe_nested_stop(), nested_source.get_token())
+              .has_value(),
+          "spawn failed");
+    check(loop.run_once().has_value(), "could not submit outer branches");
+    check(loop.run_once().has_value(), "could not submit inner branches");
+    check(loop.run_once().has_value(), "could not register nested timers");
+    check(nested_source.request_stop(), "could not request nested stop");
+    check(loop.run().has_value() && loop.empty(),
+          "nested cancellation leaked tasks");
 }

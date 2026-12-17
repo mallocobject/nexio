@@ -71,7 +71,7 @@ class Loop : util::noncopyable {
 
     enum class TaskState { Ready, Running, Waiting, ShortCircuited };
 
-    struct ForwardStop {
+    struct TaskStopCallback {
         Loop &loop;
         TaskId id;
         std::stop_source source;
@@ -94,7 +94,7 @@ class Loop : util::noncopyable {
         detail::CoroutineFrame frame;
         detail::TaskCompletion completion;
         std::stop_source stop_source;
-        std::optional<std::stop_callback<ForwardStop>> upstream_stop;
+        std::optional<std::stop_callback<TaskStopCallback>> upstream_stop;
         TaskState state{TaskState::Ready};
         TaskId next_ready{TaskId::null};
         WaitId active_wait{WaitId::null};
@@ -245,7 +245,7 @@ class Loop : util::noncopyable {
     util::Expected<TaskId> submit(detail::CoroutineFrame frame,
                                   detail::TaskContext &context,
                                   std::stop_token token,
-                                  detail::TaskCompletion completion) {
+                                  detail::TaskCompletion completion) noexcept {
         VEXIO_ASSERT(this == &current(),
                      "submit tasks on the event loop's thread");
         if (this != &current()) [[unlikely]] {
@@ -272,7 +272,8 @@ class Loop : util::noncopyable {
         context = {this, id, task.stop_source.get_token()};
         if (token.stop_possible()) {
             task.upstream_stop.emplace(
-                std::move(token), ForwardStop{*this, id, task.stop_source});
+                std::move(token),
+                TaskStopCallback{*this, id, task.stop_source});
         }
         enqueue(id, task);
         return id;
