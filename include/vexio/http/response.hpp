@@ -1,0 +1,190 @@
+#pragma once
+
+#include "vexio/util/field_map.hpp"
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace vexio::http {
+namespace detail {
+enum class ResponseType : uint8_t { Body, File };
+
+inline std::string_view code2msg(int code) noexcept {
+    switch (code) {
+    case 101:
+        return "Switching Protocols";
+    case 200:
+        return "OK";
+    case 201:
+        return "Created";
+    case 204:
+        return "No Content";
+    case 301:
+        return "Moved Permanently";
+    case 302:
+        return "Found";
+    case 304:
+        return "Not Modified";
+    case 400:
+        return "Bad Request";
+    case 401:
+        return "Unauthorized";
+    case 403:
+        return "Forbidden";
+    case 404:
+        return "Not Found";
+    case 405:
+        return "Method Not Allowed";
+    case 408:
+        return "Request Timeout";
+    case 500:
+        return "Internal Server Error";
+    case 502:
+        return "Bad Gateway";
+    case 503:
+        return "Service Unavailable";
+    default:
+        return "Unknown";
+    }
+}
+
+inline std::string_view
+guess_mime_type(const std::filesystem::path &filepath) noexcept {
+    const auto ext = filepath.extension().string();
+
+    if (ext == ".html" || ext == ".htm") {
+        return "text/html; charset=utf-8";
+    } else if (ext == ".css") {
+        return "text/css; charset=utf-8";
+    } else if (ext == ".js" || ext == ".mjs") {
+        return "application/javascript; charset=utf-8";
+    } else if (ext == ".json") {
+        return "application/json; charset=utf-8";
+    } else if (ext == ".svg") {
+        return "image/svg+xml; charset=utf-8";
+    } else if (ext == ".png") {
+        return "image/png";
+    } else if (ext == ".jpg" || ext == ".jpeg") {
+        return "image/jpeg";
+    } else if (ext == ".gif") {
+        return "image/gif";
+    } else if (ext == ".webp") {
+        return "image/webp";
+    } else if (ext == ".ico") {
+        return "image/x-icon";
+    } else if (ext == ".txt") {
+        return "text/plain; charset=utf-8";
+    } else if (ext == ".mp4") {
+        return "video/mp4";
+    }
+
+    return "application/octet-stream";
+}
+
+} // namespace detail
+
+class Response {
+  public:
+    Response() = default;
+    Response(Response &&) = default;
+    ~Response() = default;
+
+    template <typename Self>
+    decltype(auto) with_status(this Self &&self, int code) noexcept {
+        self.status_code = code;
+        self.status_msg_ = detail::code2msg(code);
+        return std::forward<Self>(self);
+    }
+
+    template <typename Self>
+    decltype(auto) with_header(this Self &&self,
+                               std::string_view key,
+                               std::string_view value) {
+        self.header_params_[key] = value;
+        return std::forward<Self>(self);
+    }
+
+    template <typename Self>
+    decltype(auto) content_type(this Self &&self, std::string_view type) {
+        return std::forward<Self>(self).with_header("content-type", type);
+    }
+
+    template <typename Self>
+    decltype(auto) keep_alive(this Self &&self, bool on = false) {
+        return std::forward<Self>(self).with_header(
+            "connection", on ? "keep-alive" : "close");
+    }
+
+    template <typename Self>
+    decltype(auto) with_file(this Self &&self,
+                             const std::filesystem::path &filepath) {
+        self.type = detail::ResponseType::File;
+        self.filepath_ = filepath;
+        return std::forward<Self>(self).content_type(
+            detail::guess_mime_type(filepath));
+    }
+
+    template <typename Self>
+    decltype(auto) with_body(this Self &&self, std::string_view entity) {
+        self.type = detail::ResponseType::Body;
+        self.body.assign(entity);
+        return std::forward<Self>(self).with_header(
+            "content-length", std::to_string(self.body.size()));
+    }
+
+    std::string to_formatted_string() const {
+        std::string result = to_head_string();
+        return result + body;
+    }
+
+    std::string to_head_string() const {
+        std::string result;
+        result.reserve(64 + header_params_.size() * 24);
+
+        result += version_;
+        result.push_back(' ');
+        const char code[4]{static_cast<char>('0' + (status_code / 100) % 10),
+                           static_cast<char>('0' + (status_code / 10) % 10),
+                           static_cast<char>('0' + status_code % 10),
+                           '\0'};
+
+        result += code;
+        result.push_back(' ');
+        result += status_msg_;
+        result += "\r\n";
+
+        for (const auto &[key, value] : header_params_) {
+            result += key;
+            result += ": ";
+            result += value;
+            result += "\r\n";
+        }
+        result += "\r\n";
+
+        return result;
+    }
+
+    void clear() {
+        status_code = 404;
+        status_msg_.clear();
+        // version_ = "HTTP/1.1";
+        header_params_.clear();
+        body.clear();
+        type = detail::ResponseType::Body;
+        filepath_.clear();
+    }
+
+    detail::ResponseType type{detail::ResponseType::Body};
+    std::string body;
+
+  private:
+    int status_code{404};
+    std::string status_msg_{detail::code2msg(404)};
+    static constexpr std::string_view version_{"HTTP/1.1"};
+    util::FieldMap header_params_;
+
+    std::string filepath_;
+};
+} // namespace vexio::http

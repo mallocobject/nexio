@@ -215,6 +215,17 @@ class Server : util::noncopyable {
   protected:
     Server() = default;
 
+    [[nodiscard]] bool has_config_error() const noexcept {
+        return static_cast<bool>(sticky_error_);
+    }
+
+    // 派生类的配置错误也由 start() 统一返回，保留首个错误。
+    void record_config_error(std::error_code error) noexcept {
+        if (!sticky_error_) {
+            sticky_error_ = error;
+        }
+    }
+
     [[nodiscard]] bool has_timeout() const noexcept {
         return timeout_ < NO_TIMEOUT;
     }

@@ -55,7 +55,7 @@ class Stream : util::noncopyable {
 
     async::Task<util::Expected<>> shutdown() {
         if (write_fd < 0) {
-            co_return util::Expected<>{};
+            co_return {};
         }
 
         co_await co_await flush();
@@ -116,7 +116,7 @@ class Stream : util::noncopyable {
         }
 
         if (write_buf.readable_bytes() == 0) {
-            co_return util::Expected<>{};
+            co_return {};
         }
         co_return co_await flush();
     }
@@ -164,7 +164,7 @@ class Stream : util::noncopyable {
 
             // 一次 writev 全发完
             if (write_buf.readable_bytes() == 0) {
-                co_return util::Expected<>{};
+                co_return {};
             }
         } else {
             for (const auto part : parts) {
@@ -212,7 +212,7 @@ class Stream : util::noncopyable {
             co_return util::Unexpected{util::from_errno(errno)};
         }
 
-        co_return util::Expected<>{};
+        co_return {};
     }
 
     async::FdAwaiter<async::FdRegistration::ReadEvent> read_awaiter_;

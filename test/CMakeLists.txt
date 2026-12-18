@@ -26,6 +26,15 @@ target_link_libraries(tcp_test PRIVATE vexio::vexio)
 add_executable(buffer_test buffer_test.cpp)
 target_link_libraries(buffer_test PRIVATE vexio::vexio)
 
+add_executable(http_request_test http_request_test.cpp)
+target_link_libraries(http_request_test PRIVATE vexio::vexio)
+
+add_executable(http_server_test http_server_test.cpp)
+target_link_libraries(http_server_test PRIVATE vexio::vexio Threads::Threads)
+
+add_executable(radix_tree_test radix_tree_test.cpp)
+target_link_libraries(radix_tree_test PRIVATE vexio::vexio)
+
 add_executable(stream_test stream_test.cpp)
 target_link_libraries(stream_test PRIVATE vexio::vexio)
 

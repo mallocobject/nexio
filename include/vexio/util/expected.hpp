@@ -18,6 +18,7 @@ enum class Error : int {
     EmptyTask,             // 提交的任务没有协程帧
     InsufficientData = 11, // 可读数据不足，保留原有错误码
     InvalidAddress,        // 地址格式无效
+    InvalidRoute,          // 路由注册失败
 };
 
 inline const std::error_category &error_category() {
@@ -54,6 +55,8 @@ inline const std::error_category &error_category() {
                 return "Insufficient readable data";
             case InvalidAddress:
                 return "Invalid address";
+            case InvalidRoute:
+                return "Route registration failed";
             default:
                 return "Unknown core error";
             }
