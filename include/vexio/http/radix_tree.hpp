@@ -15,45 +15,6 @@ namespace vexio::http::detail {
 /// 静态边按字节压缩，可跨越多个路径段。:name 捕获一段，末尾的 * 匹配剩余路径。
 template <typename T>
 class RadixTree {
-  private:
-    struct Node {
-        using Ptr = std::unique_ptr<Node>;
-        using Branches = std::unordered_map<char, Ptr>;
-
-        explicit Node(std::string_view label = {}) : label(label) {
-        }
-
-        // 静态边保存完整前缀，参数边保存参数名。
-        std::string label;
-        std::optional<T> value;
-        Ptr param;
-        Ptr wildcard;
-
-        // 静态子节点只有一个时直接持有，首次分叉时才创建索引。
-        Ptr child;
-        std::unique_ptr<Branches> branches;
-
-        Ptr *find_child(char first) {
-            if (branches) {
-                auto it = branches->find(first);
-                return it == branches->end() ? nullptr : &it->second;
-            }
-            return child && child->label.front() == first ? &child : nullptr;
-        }
-
-        void add_child(Ptr next) {
-            if (!branches) {
-                if (!child) {
-                    child = std::move(next);
-                    return;
-                }
-                branches = std::make_unique<Branches>();
-                branches->emplace(child->label.front(), std::move(child));
-            }
-            branches->emplace(next->label.front(), std::move(next));
-        }
-    };
-
   public:
     /// 路径长度上限，与解析器的 kMaxUrlPathLen 取同一个值
     inline static constexpr size_t kMaxPathLen = 1024;
@@ -244,6 +205,44 @@ class RadixTree {
     }
 
   private:
+    struct Node {
+        using Ptr = std::unique_ptr<Node>;
+        using Branches = std::unordered_map<char, Ptr>;
+
+        explicit Node(std::string_view label = {}) : label(label) {
+        }
+
+        // 静态边保存完整前缀，参数边保存参数名。
+        std::string label;
+        std::optional<T> value;
+        Ptr param;
+        Ptr wildcard;
+
+        // 静态子节点只有一个时直接持有，首次分叉时才创建索引。
+        Ptr child;
+        std::unique_ptr<Branches> branches;
+
+        Ptr *find_child(char first) {
+            if (branches) {
+                auto it = branches->find(first);
+                return it == branches->end() ? nullptr : &it->second;
+            }
+            return child && child->label.front() == first ? &child : nullptr;
+        }
+
+        void add_child(Ptr next) {
+            if (!branches) {
+                if (!child) {
+                    child = std::move(next);
+                    return;
+                }
+                branches = std::make_unique<Branches>();
+                branches->emplace(child->label.front(), std::move(child));
+            }
+            branches->emplace(next->label.front(), std::move(next));
+        }
+    };
+
     static Node *insert_static(Node *cur, std::string_view prefix) {
         while (!prefix.empty()) {
             auto *edge = cur->find_child(prefix.front());

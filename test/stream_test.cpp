@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <system_error>
 #include <unistd.h>
@@ -274,6 +275,71 @@ void test_cancel_write(bool vectored) {
           "cancelled write lost the remaining bytes");
 }
 
+UniqueFd make_file(std::string_view data) {
+    UniqueFd file{::memfd_create("stream_test", MFD_CLOEXEC)};
+    check(file >= 0, "memfd_create failed");
+    check(::write(file, data.data(), data.size()) ==
+              static_cast<ssize_t>(data.size()),
+          "file write failed");
+    return file;
+}
+
+void test_send_file() {
+    auto sockets = socket_pair();
+    auto stream = create_stream(sockets[0]);
+    shrink_send_queue(stream);
+    std::string data(512 * 1024 + 17, '\0');
+    for (std::size_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<char>(i % 251);
+    }
+    auto file = make_file(data);
+    const int fd = file.get();
+    stream.write_buf.append("head"sv);
+    // 文件后续增长的部分不得超过已承诺的发送长度。
+    data.pop_back();
+    std::string output(4 + data.size(), '\0');
+    std::optional<Expected<>> result;
+    auto &loop = Loop::current();
+    auto task = stream.send_file(std::move(file), data.size());
+    require(vexio::async::spawn(loop, capture(std::move(task), result)),
+            "spawn");
+    require(vexio::async::spawn(loop, drain_exact(sockets[1], output)),
+            "spawn");
+    require(loop.run(), "Loop::run");
+    require(std::move(result.value()), "send_file with backpressure");
+    check(output == "head" + data && recv_available(sockets[1]).empty(),
+          "send_file sent incorrect bytes");
+    check(fd_closed(fd), "send_file leaked its source fd");
+}
+
+void test_send_file_short_source() {
+    auto sockets = socket_pair();
+    auto stream = create_stream(sockets[0]);
+    auto file = make_file("abc");
+    const int fd = file.get();
+    auto result = run(stream.send_file(std::move(file), 4));
+    check(!result &&
+              result.error() == vexio::util::make_error_code(
+                                    vexio::util::Error::InsufficientData),
+          "short source did not report early EOF");
+    check(recv_available(sockets[1]) == "abc" && fd_closed(fd),
+          "short source leaked fd or corrupted bytes");
+}
+
+void test_cancel_send_file() {
+    auto sockets = socket_pair();
+    auto stream = create_stream(sockets[0]);
+    shrink_send_queue(stream);
+    constexpr std::size_t size = 512 * 1024;
+    auto file = make_file(std::string(size, 'a'));
+    const int fd = file.get();
+    bool cancelled = false;
+    auto result = run_with_cancellation(stream.send_file(std::move(file), size),
+                                        cancelled);
+    check(cancelled && was_cancelled(result), "send_file ignored cancellation");
+    check(fd_closed(fd), "cancelled send_file leaked its source fd");
+}
+
 void test_half_close() {
     auto sockets = socket_pair();
     auto stream = create_stream(sockets[0]);
@@ -408,6 +474,9 @@ int main() {
         {"large write_many under backpressure", [] { test_large_write(true); }},
         {"write propagates cancellation", [] { test_cancel_write(false); }},
         {"write_many propagates cancellation", [] { test_cancel_write(true); }},
+        {"send_file under backpressure", test_send_file},
+        {"send_file reports early EOF", test_send_file_short_source},
+        {"send_file propagates cancellation", test_cancel_send_file},
         {"half-close preserves read direction", test_half_close},
         {"half-close with a full kernel send queue",
          test_half_close_full_kernel_queue},

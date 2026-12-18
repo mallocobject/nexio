@@ -7,6 +7,7 @@
 #include "vexio/http/request.hpp"
 #include "vexio/http/response.hpp"
 #include "vexio/http/router.hpp"
+#include "vexio/http/sender.hpp"
 #include "vexio/net/server.hpp"
 #include "vexio/net/stream.hpp"
 #include "vexio/util/expected.hpp"
@@ -118,9 +119,7 @@ class Server : public net::Server {
 
                     res.keep_alive(req.keep_alive);
 
-                    std::string head = res.to_head_string();
-                    std::array<std::string_view, 2> parts{head, res.body};
-                    co_awaits stream.write_many(parts);
+                    co_awaits detail::Sender::send(stream, res);
 
                     if (!req.keep_alive) {
                         co_return {};

@@ -11,8 +11,10 @@
 #include "vexio/util/logger.hpp"
 #include "vexio/util/noncopyable.hpp"
 #include "vexio/util/unique_fd.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/sendfile.h>
 #include <utility>
 
 namespace vexio::net {
@@ -173,6 +175,39 @@ class Stream : util::noncopyable {
         }
 
         co_return co_await flush();
+    }
+
+    // 接管文件描述符，从文件起始位置发送指定字节数。
+    async::Task<util::Expected<>> send_file(util::UniqueFd file,
+                                            std::size_t size) {
+        if (write_buf.readable_bytes() != 0) {
+            co_awaits flush();
+        }
+
+        constexpr std::size_t kMaxSend = 0x7ffff000; // Linux sendfile 单次上限
+        off_t offset = 0;
+        while (size > 0) {
+            const auto n =
+                ::sendfile(write_fd, file, &offset, std::min(size, kMaxSend));
+            if (n > 0) {
+                size -= static_cast<std::size_t>(n);
+                continue;
+            }
+            if (n == 0) {
+                // 文件被截短，已发送的 Content-Length 无法再满足。
+                co_return util::Unexpected{
+                    util::make_error_code(util::Error::InsufficientData)};
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                co_awaits write_awaiter_;
+                continue;
+            }
+            co_return util::Unexpected{util::from_errno(errno)};
+        }
+        co_return {};
     }
 
     util::UniqueFd read_fd{-1};

@@ -98,6 +98,7 @@ class Response {
         return std::forward<Self>(self);
     }
 
+    // avoid assigning value to content-length or transfer-encoding
     template <typename Self>
     decltype(auto) with_header(this Self &&self,
                                std::string_view key,
@@ -121,7 +122,7 @@ class Response {
     decltype(auto) with_file(this Self &&self,
                              const std::filesystem::path &filepath) {
         self.type = detail::ResponseType::File;
-        self.filepath_ = filepath;
+        self.filepath = filepath;
         return std::forward<Self>(self).content_type(
             detail::guess_mime_type(filepath));
     }
@@ -130,8 +131,7 @@ class Response {
     decltype(auto) with_body(this Self &&self, std::string_view entity) {
         self.type = detail::ResponseType::Body;
         self.body.assign(entity);
-        return std::forward<Self>(self).with_header(
-            "content-length", std::to_string(self.body.size()));
+        return std::forward<Self>(self);
     }
 
     std::string to_formatted_string() const {
@@ -140,18 +140,17 @@ class Response {
     }
 
     std::string to_head_string() const {
+        return to_head_string(body.size());
+    }
+
+    std::string to_head_string(std::size_t content_length) const {
         std::string result;
         result.reserve(64 + header_params_.size() * 24);
 
         result += version_;
-        result.push_back(' ');
-        const char code[4]{static_cast<char>('0' + (status_code / 100) % 10),
-                           static_cast<char>('0' + (status_code / 10) % 10),
-                           static_cast<char>('0' + status_code % 10),
-                           '\0'};
-
-        result += code;
-        result.push_back(' ');
+        result += ' ';
+        result += std::to_string(status_code);
+        result += ' ';
         result += status_msg_;
         result += "\r\n";
 
@@ -161,30 +160,37 @@ class Response {
             result += value;
             result += "\r\n";
         }
-        result += "\r\n";
 
+        // RFC 9110 §8.6
+        if (status_code >= 200 && status_code != 204 && status_code != 304) {
+            result += "content-length: ";
+            result += std::to_string(content_length);
+            result += "\r\n";
+        }
+
+        result += "\r\n";
         return result;
     }
 
     void clear() {
+        type = detail::ResponseType::Body;
+        body.clear();
+        filepath.clear();
+
         status_code = 404;
         status_msg_.clear();
         // version_ = "HTTP/1.1";
         header_params_.clear();
-        body.clear();
-        type = detail::ResponseType::Body;
-        filepath_.clear();
     }
 
     detail::ResponseType type{detail::ResponseType::Body};
     std::string body;
+    std::filesystem::path filepath;
 
   private:
     int status_code{404};
     std::string status_msg_{detail::code2msg(404)};
     static constexpr std::string_view version_{"HTTP/1.1"};
     util::FieldMap header_params_;
-
-    std::string filepath_;
 };
 } // namespace vexio::http
