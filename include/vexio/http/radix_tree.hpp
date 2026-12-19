@@ -16,8 +16,7 @@ namespace vexio::http::detail {
 template <typename T>
 class RadixTree {
   public:
-    /// 路径长度上限，与解析器的 kMaxUrlPathLen 取同一个值
-    inline static constexpr size_t kMaxPathLen = 1024;
+    inline static constexpr size_t kMaxPathLen = 1024; // Parser::kMaxUrlPathLen
 
     RadixTree() : root_(std::make_unique<Node>()) {
     }
@@ -43,14 +42,8 @@ class RadixTree {
     }
 
     /// 就地归一化：折叠 "."、".." 和重复的 '/'。
-    ///
-    /// 结果只会更短（不以 '/' 开头时先补一个），所以能在原缓冲上重写 ——
-    /// 原实现建一个 deque<string_view> 再拼一个新字符串，每请求两次分配。
-    /// 多出来的 ".." 直接丢弃，不允许逃出根目录。
     static void normalize_in_place(std::string &path) {
-        // 超过上限、或含内嵌 NUL 的路径一律折算成根。前者解析层已经挡过，
-        // 这里是兜底；后者防的是下游把 url_path 直接拼成文件路径 ——
-        // C 接口遇 NUL 会截断，归一化就白做了。
+        // 超过上限、或含内嵌 NUL 的路径一律折算成根
         if (path.size() > kMaxPathLen || path.find('\0') != std::string::npos) {
             path.assign("/");
             return;
@@ -67,7 +60,7 @@ class RadixTree {
         constexpr size_t npos = std::string::npos;
         const size_t n = path.size();
         size_t r = 0; // 读指针
-        size_t w = 0; // 写指针；恒有 w < r，写不会踩到还没读的字节
+        size_t w = 0; // 写指针
 
         while (r < n) {
             while (r < n && path[r] == '/') {
