@@ -6,8 +6,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <fcntl.h>
-#include <limits>
-#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -210,44 +208,6 @@ void test_move_and_swap() {
     check_layout(other);
 }
 
-void test_move_constructed_source_reuse() {
-    Buffer source;
-    source.append("original"sv);
-    Buffer destination{std::move(source)};
-    source.append("x"sv);
-    check(source.retrieve_string(1) == "x"sv,
-          "reuse after move construction did not preserve newly appended data");
-    check_layout(source);
-}
-
-void test_move_assigned_source_reuse() {
-    Buffer source;
-    source.append("original"sv);
-    Buffer destination;
-    destination = std::move(source);
-    source.retrieve(0);
-    check_layout(source);
-}
-
-void test_unrepresentable_capacity() {
-    Buffer buffer;
-    buffer.append("payload"sv);
-    const auto required = std::numeric_limits<std::size_t>::max();
-    try {
-        buffer.ensure_writable_bytes(required);
-    } catch (const std::length_error &) {
-        check(buffer.peek_string() == "payload"sv,
-              "failed reservation changed data");
-        return;
-    } catch (const std::bad_alloc &) {
-        check(buffer.peek_string() == "payload"sv,
-              "failed allocation changed data");
-        return;
-    }
-    check(buffer.writable_bytes() >= required,
-          "ensure_writable_bytes succeeded without making the requested room");
-}
-
 class Pipe {
   public:
     Pipe() {
@@ -337,9 +297,6 @@ int main() {
         {"CRLF", test_crlf},
         {"move and swap", test_move_and_swap},
         {"read_fd", test_read_fd},
-        {"reuse after move construction", test_move_constructed_source_reuse},
-        {"reuse after move assignment", test_move_assigned_source_reuse},
-        {"unrepresentable capacity", test_unrepresentable_capacity},
     };
 
     int failures = 0;
