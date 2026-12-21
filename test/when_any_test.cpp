@@ -102,6 +102,49 @@ read_loser(int fd, char &byte, bool &cancelled, FrameGuard) {
     co_return result;
 }
 
+async::Task<> pending_scope(int fd, bool &destroyed) {
+    // Both guards refer into the parent frame and must run before its
+    // destructor.
+    bool reader = false;
+    bool timer = false;
+    struct CheckOrder {
+        bool &reader;
+        bool &timer;
+        bool &destroyed;
+
+        ~CheckOrder() {
+            destroyed = reader && timer;
+        }
+    } guard{reader, timer, destroyed};
+    char byte{};
+    bool cancelled = false;
+    (void)co_await async::when_any(
+        read_loser(fd, byte, cancelled, FrameGuard{reader}),
+        delay(1h, FrameGuard{timer}));
+    throw std::runtime_error("discarded task was resumed");
+}
+
+void test_discard_pending(async::Loop &loop, int fd) {
+    bool scope_destroyed = false;
+    bool queued_destroyed = false;
+    std::stop_source source;
+    check(async::spawn(
+              loop, pending_scope(fd, scope_destroyed), source.get_token())
+              .has_value(),
+          "scope submission failed");
+    // Start the parent, the branches and the nested read.
+    for (int i = 0; i < 3; ++i) {
+        check(loop.run_once().has_value(), "wait registration failed");
+    }
+    check(
+        async::spawn(loop, delay(1h, FrameGuard{queued_destroyed})).has_value(),
+        "queued task submission failed");
+    loop.discard_pending();
+    check(scope_destroyed && queued_destroyed && loop.empty(),
+          "discard lost a frame or released a parent before its children");
+    source.request_stop();
+}
+
 vexio::async::Task<> test_immediate_winner() {
     bool first_started = false;
     bool second_started = false;
@@ -257,7 +300,7 @@ vexio::async::Task<> test_await_empty_task() {
           "awaiting an empty Task<> did not return EmptyTask");
 }
 
-vexio::async::Task<> observe_parent_stop() {
+vexio::async::Task<> observe_parent_stop(bool &observed) {
     bool first_destroyed = false;
     bool second_destroyed = false;
     auto result = co_await vexio::async::when_any(
@@ -268,9 +311,10 @@ vexio::async::Task<> observe_parent_stop() {
           "parent stop did not cancel the group");
     check(first_destroyed && second_destroyed,
           "parent stop returned with outstanding branches");
+    observed = true;
 }
 
-async::Task<> observe_nested_stop() {
+async::Task<> observe_nested_stop(bool &observed) {
     bool inner_destroyed = false;
     bool outer_destroyed = false;
     auto result = co_await async::when_any(
@@ -282,6 +326,19 @@ async::Task<> observe_nested_stop() {
           "parent stop did not cancel the nested group");
     check(inner_destroyed && outer_destroyed,
           "parent stop returned before nested branches were destroyed");
+    observed = true;
+}
+
+async::Task<> test_scope_stop() {
+    bool parent = false;
+    bool nested = false;
+    auto result = co_await async::when_any(observe_parent_stop(parent),
+                                           observe_nested_stop(nested),
+                                           async::sleep_for(1ms));
+    check(result && result->index() == 2 && parent && nested,
+          "outer winner did not drain both scopes");
+    check((co_await async::sleep_for(0ms)).has_value(),
+          "branch cancellation escaped into the caller");
 }
 } // namespace
 
@@ -292,8 +349,7 @@ int main() {
                                          vexio::util::Error::EmptyTask),
           "spawn did not report an empty task");
     const auto submitted = vexio::async::spawn(loop, test_await_empty_task());
-    check(submitted && *submitted != vexio::async::TaskId::null,
-          "spawn did not return a task ID");
+    check(submitted.has_value(), "spawn failed");
     check(vexio::async::spawn(loop, test_immediate_winner()).has_value(),
           "spawn failed");
     check(vexio::async::spawn(loop, test_winner_failure()).has_value(),
@@ -307,6 +363,7 @@ int main() {
     int fds[2];
     check(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) == 0,
           "socketpair failed");
+    test_discard_pending(loop, fds[0]);
     check(
         vexio::async::spawn(loop, test_timer_wins(fds[0], fds[1])).has_value(),
         "spawn failed");
@@ -317,23 +374,7 @@ int main() {
     ::close(fds[0]);
     ::close(fds[1]);
 
-    std::stop_source source;
-    check(vexio::async::spawn(loop, observe_parent_stop(), source.get_token())
-              .has_value(),
-          "spawn failed");
-    check(loop.run_once().has_value(), "could not submit branches");
-    check(loop.run_once().has_value(), "could not register timers");
-    check(source.request_stop(), "could not request parent stop");
-    check(loop.run().has_value(), "Loop::run failed");
-
-    std::stop_source nested_source;
-    check(async::spawn(loop, observe_nested_stop(), nested_source.get_token())
-              .has_value(),
-          "spawn failed");
-    check(loop.run_once().has_value(), "could not submit outer branches");
-    check(loop.run_once().has_value(), "could not submit inner branches");
-    check(loop.run_once().has_value(), "could not register nested timers");
-    check(nested_source.request_stop(), "could not request nested stop");
+    check(async::spawn(loop, test_scope_stop()).has_value(), "spawn failed");
     check(loop.run().has_value() && loop.empty(),
           "nested cancellation leaked tasks");
 }

@@ -21,8 +21,8 @@ struct TimerAwaiter {
 
     template <typename P>
     bool await_suspend(std::coroutine_handle<P> handle) {
-        const auto &task = handle.promise();
-        return task.loop->wait_for_timer(task, duration_, result_);
+        return Loop::current().reactor_.wait(
+            handle.promise(), duration_, result_);
     }
 
     util::Expected<> await_resume() noexcept {

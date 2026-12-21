@@ -1,38 +1,67 @@
 #pragma once
 
 #include "vexio/util/expected.hpp"
-#include <atomic>
+#include <coroutine>
 #include <cstdint>
+#include <exception>
+#include <memory>
 #include <stop_token>
 
-namespace vexio::async {
-class Loop;
+namespace vexio::async::detail {
+struct TaskPromiseBase;
 
-enum class TaskId : std::uint64_t { null = 0 };
+// 调度器摘下任务后交出帧的所有权。complete 须先取出结果，再销毁帧和通知等待方。
+struct TaskCompletion {
+    using CompleteFn = util::Expected<> (*)(TaskPromiseBase &, void *) noexcept;
 
-namespace detail {
-inline util::Expected<TaskId> allocate_task_id() {
-    static constinit std::atomic<TaskId> next{TaskId{1}};
-    auto id = next.load(std::memory_order_relaxed);
-    for (;;) {
-        // Keep the counter at null after the last ID has been issued.
-        if (id == TaskId::null) [[unlikely]] {
-            return util::Unexpected{
-                util::make_error_code(util::Error::ResourceExhausted)};
-        }
-        const auto following =
-            static_cast<TaskId>(static_cast<std::uint64_t>(id) + 1);
-        if (next.compare_exchange_weak(
-                id, following, std::memory_order_relaxed)) {
-            return id;
-        }
-    }
-}
-
-struct TaskContext {
-    Loop *loop{nullptr};
-    TaskId id{TaskId::null};
-    std::stop_token token;
+    CompleteFn complete;
+    void *context;
 };
-} // namespace detail
-} // namespace vexio::async
+
+enum class TaskState : std::uint8_t {
+    Initial, // 第一次恢复前，即使已入队也允许跳过协程体。
+    Ready,
+    Running,
+    Waiting,
+    ShortCircuited
+};
+
+struct TaskPromiseBase {
+    std::coroutine_handle<> handle;
+    std::stop_token token;
+    TaskCompletion completion{};
+    std::exception_ptr exception_;
+    TaskState state{TaskState::Initial};
+
+    bool started() const noexcept {
+        return state != TaskState::Initial;
+    }
+
+    constexpr auto initial_suspend() const noexcept -> std::suspend_always {
+        return {};
+    }
+
+    constexpr auto final_suspend() const noexcept -> std::suspend_always {
+        return {};
+    }
+
+    void unhandled_exception() noexcept {
+        exception_ = std::current_exception();
+    }
+
+  private:
+    friend class Scheduler;
+
+    TaskPromiseBase *prev_active{nullptr};
+    TaskPromiseBase *next_active{nullptr};
+    TaskPromiseBase *next_ready{nullptr};
+};
+
+struct CoroutineFrameDeleter {
+    void operator()(TaskPromiseBase *promise) const noexcept {
+        promise->handle.destroy();
+    }
+};
+
+using CoroutineFrame = std::unique_ptr<TaskPromiseBase, CoroutineFrameDeleter>;
+} // namespace vexio::async::detail

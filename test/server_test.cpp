@@ -12,6 +12,7 @@
 #include <poll.h>
 #include <set>
 #include <stdexcept>
+#include <stop_token>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -73,6 +74,21 @@ ssize_t receive(int fd, char &byte) {
 struct Listener {
     UniqueFd fd{require(Socket::socket())};
 
+    std::stop_source done{std::nostopstate};
+
+    void start(Task<Expected<>> listener) {
+        done = std::stop_source{};
+        auto &loop = Loop::current();
+        require(
+            vexio::async::spawn(loop, std::move(listener), done.get_token()));
+        require(loop.run_once());
+    }
+
+    void stop() {
+        check(done.request_stop(), "listener was already stopped");
+        require(Loop::current().run());
+    }
+
     Listener() {
         require(Socket::bind(fd.get(), Address{0}));
         require(Socket::listen(fd.get()));
@@ -133,6 +149,40 @@ void test_loop_failure() {
 Task<> mark_started(bool &started) {
     started = true;
     co_return;
+}
+
+void test_prepare_retry() {
+    // 使用尚未初始化的线程本地 Loop，主线程的 Loop 已在 main 中准备好。
+    std::jthread worker([] {
+        auto &loop = Loop::current();
+        bool started = false;
+        require(vexio::async::spawn(loop, mark_started(started)));
+        fail_epoll = true;
+        const auto first = loop.run_once();
+        check(!first && first.error() == vexio::util::from_errno(EMFILE) &&
+                  !started && !loop.is_running(),
+              "initialization failure lost the error or consumed the task");
+        require(loop.run_once());
+        check(started && loop.empty(), "could not retry loop initialization");
+    });
+}
+
+Task<> check_reentry(Loop &loop) {
+    const auto error =
+        vexio::util::make_error_code(vexio::util::Error::InvalidOperation);
+    const auto once = loop.run_once();
+    const auto run = loop.run();
+    check(!once && once.error() == error && !run && run.error() == error &&
+              loop.is_running(),
+          "nested drive changed the running loop");
+    co_return;
+}
+
+void test_loop_reentry() {
+    auto &loop = Loop::current();
+    require(vexio::async::spawn(loop, check_reentry(loop)));
+    require(loop.run());
+    check(loop.empty() && !loop.is_running(), "loop did not finish normally");
 }
 
 void test_busy_loop() {
@@ -284,9 +334,7 @@ void test_batch() {
     int accepted = 0;
     server.on_accept([&](int, const Address &) { ++accepted; });
     auto &loop = Loop::current();
-    auto id = require(
-        vexio::async::spawn(loop, server.server_loop(listener.fd.get())));
-    require(loop.run_once());
+    listener.start(server.server_loop(listener.fd.get()));
     std::vector<UniqueFd> clients;
     for (int i = 0; i < 70; ++i) {
         clients.push_back(connect_to(listener.fd.get()));
@@ -297,8 +345,7 @@ void test_batch() {
         require(loop.run_once());
     }
     check(accepted == 70, "remaining connections did not wake the listener");
-    loop.cancel(id);
-    require(loop.run());
+    listener.stop();
     check(server.handled == 70, "missing handlers after cancelling listener");
 }
 
@@ -314,9 +361,7 @@ void test_slots() {
         }
     });
     auto &loop = Loop::current();
-    auto id = require(
-        vexio::async::spawn(loop, server.server_loop(listener.fd.get())));
-    require(loop.run_once());
+    listener.start(server.server_loop(listener.fd.get()));
     auto failed_callback = connect_to(listener.fd.get());
     auto failed_handler = connect_to(listener.fd.get());
     auto rejected = connect_to(listener.fd.get());
@@ -325,8 +370,7 @@ void test_slots() {
         require(loop.run_once());
     }
     check(callbacks == 2, "slot leaked after callback or limit exceeded");
-    loop.cancel(id);
-    require(loop.run());
+    listener.stop();
     check(server.handled == 1, "unexpected handler count");
     char byte{};
     for (int fd :
@@ -335,12 +379,9 @@ void test_slots() {
     }
 
     auto next = connect_to(listener.fd.get());
-    id = require(
-        vexio::async::spawn(loop, server.server_loop(listener.fd.get())));
+    listener.start(server.server_loop(listener.fd.get()));
     require(loop.run_once());
-    require(loop.run_once());
-    loop.cancel(id);
-    require(loop.run());
+    listener.stop();
     check(server.handled == 2 && receive(next.get(), byte) == 1 && byte == 'x',
           "slot leaked after handler exception");
 }
@@ -350,9 +391,7 @@ void test_emfile() {
     TestServer server;
     auto &loop = Loop::current();
     const auto before = fd_count();
-    auto id = require(
-        vexio::async::spawn(loop, server.server_loop(listener.fd.get())));
-    require(loop.run_once());
+    listener.start(server.server_loop(listener.fd.get()));
     check(fd_count() == before + 2, "listener did not reserve two fds");
     auto dropped = connect_to(listener.fd.get());
     auto next = connect_to(listener.fd.get());
@@ -364,8 +403,7 @@ void test_emfile() {
           "reserve fd did not allow shedding one connection");
     require(loop.run_once()); // async retry timer
     require(loop.run_once()); // next accept
-    loop.cancel(id);
-    require(loop.run());
+    listener.stop();
     check(server.handled == 1 && receive(next.get(), byte) == 1,
           "listener did not recover from EMFILE");
 }
@@ -375,9 +413,7 @@ void test_dup_failure() {
     TestServer server;
     server.set_max_num_connections(1);
     auto &loop = Loop::current();
-    auto id = require(
-        vexio::async::spawn(loop, server.server_loop(listener.fd.get())));
-    require(loop.run_once());
+    listener.start(server.server_loop(listener.fd.get()));
     auto dropped = connect_to(listener.fd.get());
     auto next = connect_to(listener.fd.get());
 
@@ -400,8 +436,7 @@ void test_dup_failure() {
     while (server.handled == 0) {
         require(loop.run_once());
     }
-    loop.cancel(id);
-    require(loop.run());
+    listener.stop();
     check(server.handled == 1 && receive(next.get(), byte) == 1 && byte == 'x',
           "connection slot not recovered after dup failure");
 }
@@ -449,6 +484,8 @@ int main() {
     } cases[]{
         {"configuration and bind errors", test_configuration},
         {"partial loop startup failure", test_loop_failure},
+        {"loop initialization retry", test_prepare_retry},
+        {"reject nested loop execution", test_loop_reentry},
         {"preserve unrelated tasks", test_busy_loop},
         {"poll failure and retry", test_poll_failure},
         {"server poll failure and cleanup", test_server_poll_failure},

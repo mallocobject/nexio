@@ -44,9 +44,10 @@ using WhenAnyResult =
 namespace detail {
 template <typename... Ts>
 class WhenAnyAwaiter {
+    using Tasks = std::tuple<Task<Ts>...>;
     using Result = WhenAnyResult<Ts...>;
 
-    struct GroupStopCallback {
+    struct ScopeStopCallback {
         std::stop_source source;
 
         void operator()() noexcept {
@@ -55,8 +56,7 @@ class WhenAnyAwaiter {
     };
 
   public:
-    explicit WhenAnyAwaiter(std::tuple<Task<Ts>...> &&tasks)
-        : tasks_(std::move(tasks)) {
+    explicit WhenAnyAwaiter(Tasks &&tasks) : tasks_(std::move(tasks)) {
     }
 
     bool await_ready() const noexcept {
@@ -65,22 +65,20 @@ class WhenAnyAwaiter {
 
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> caller) noexcept {
-        const auto &parent = caller.promise();
-        parent_id_ = parent.id;
-        if (parent.token.stop_requested()) {
+        parent_ = &caller.promise();
+        if (parent_->token.stop_requested()) {
             return false;
         }
-        upstream_stop_.emplace(parent.token, GroupStopCallback{stop_source_});
-
-        if (!submit_children(*parent.loop, std::index_sequence_for<Ts...>{})) {
-            stop_source_.request_stop();
+        if (parent_->token.stop_possible()) {
+            upstream_stop_.emplace(parent_->token,
+                                   ScopeStopCallback{stop_source_});
         }
 
+        submit_children(std::index_sequence_for<Ts...>{});
         return remaining_ != 0;
     }
 
     Result await_resume() {
-        // after_destroy resumes us only after every branch has been destroyed.
         if (exception_) [[unlikely]] {
             std::rethrow_exception(exception_);
         }
@@ -93,20 +91,19 @@ class WhenAnyAwaiter {
 
   private:
     template <std::size_t... Is>
-    bool submit_children(Loop &loop, std::index_sequence<Is...>) {
-        return (submit_child<Is>(loop) && ...);
+    void submit_children(std::index_sequence<Is...>) noexcept {
+        auto &loop = Loop::current();
+        // 首次失败时停止提交，已提交的分支仍需逐个完成清理。
+        if (!(submit_child<Is>(loop) && ...)) {
+            stop_source_.request_stop();
+        }
     }
 
     template <std::size_t I>
-    bool submit_child(Loop &loop) {
-        const auto submitted =
-            submit_task(loop,
-                        std::move(std::get<I>(tasks_)),
-                        stop_source_.get_token(),
-                        TaskCompletion{.collect = collect<I>,
-                                       .result = this,
-                                       .cancel = cancel<I>,
-                                       .after_destroy = after_destroy<I>});
+    bool submit_child(Loop &loop) noexcept {
+        auto &task = std::get<I>(tasks_);
+        const auto submitted = std::move(task).submit(
+            loop, stop_source_.get_token(), {complete<I>, this});
         if (!submitted) [[unlikely]] {
             result_.emplace(util::Unexpected{submitted.error()});
             return false;
@@ -115,69 +112,50 @@ class WhenAnyAwaiter {
         return true;
     }
 
-    bool claim_winner(std::size_t index) noexcept {
-        if (winner_ || stop_source_.stop_requested()) {
-            return false;
-        }
-        winner_ = index;
-        return true;
-    }
-
     template <std::size_t I>
-    static util::Expected<> collect(std::coroutine_handle<> frame,
-                                    void *destination) noexcept {
-        auto &group = *static_cast<WhenAnyAwaiter *>(destination);
-        if (!group.claim_winner(I)) {
-            return {};
+    static util::Expected<> complete(TaskPromiseBase &base,
+                                     void *context) noexcept {
+        auto &scope = *static_cast<WhenAnyAwaiter *>(context);
+        const bool won = base.started() && !scope.stop_source_.stop_requested();
+        if (won) {
+            using Branch = std::tuple_element_t<I, Tasks>;
+            auto &promise = static_cast<typename Branch::promise_type &>(base);
+            scope.template save_result<I>(promise);
         }
 
-        using T = std::tuple_element_t<I, std::tuple<Ts...>>;
-        using Promise = typename Task<T>::promise_type;
-        const auto handle =
-            std::coroutine_handle<Promise>::from_address(frame.address());
-
-        auto &promise = handle.promise();
-        if (promise.exception_) [[unlikely]] {
-            group.exception_ = std::move(promise.exception_);
-            return {};
+        // 胜者先释放帧中的资源，再取消其他分支。最后一个分支销毁后才能唤醒父任务。
+        base.handle.destroy();
+        if (won) {
+            scope.stop_source_.request_stop();
         }
-        auto &result = promise.result();
-        if (!result) {
-            group.result_.emplace(util::Unexpected{result.error()});
-        } else if constexpr (std::is_void_v<WhenAnyValue<T>>) {
-            group.result_.emplace(std::in_place, std::in_place_index<I>);
-        } else {
-            group.result_.emplace(
-                std::in_place, std::in_place_index<I>, std::move(*result));
+        if (--scope.remaining_ == 0) {
+            Loop::current().scheduler_.wake(*scope.parent_);
         }
-
         return {};
     }
 
-    template <std::size_t I>
-    static void cancel(void *destination) noexcept {
-        auto &group = *static_cast<WhenAnyAwaiter *>(destination);
-        if (group.claim_winner(I)) {
-            group.result_.emplace(util::Unexpected{
-                util::make_error_code(util::Error::Cancelled)});
+    template <std::size_t I, typename T>
+    void save_result(TaskPromise<T> &promise) noexcept {
+        if (promise.exception_) [[unlikely]] {
+            exception_ = std::move(promise.exception_);
+            return;
+        }
+        auto &result = promise.result();
+        if (!result) {
+            result_.emplace(util::Unexpected{result.error()});
+        } else if constexpr (std::is_void_v<WhenAnyValue<T>>) {
+            result_.emplace(std::in_place, std::in_place_index<I>);
+        } else {
+            result_.emplace(
+                std::in_place, std::in_place_index<I>, std::move(*result));
         }
     }
 
-    template <std::size_t I>
-    static TaskId after_destroy(void *destination) noexcept {
-        auto &group = *static_cast<WhenAnyAwaiter *>(destination);
-        if (group.winner_ == I) {
-            group.stop_source_.request_stop();
-        }
-        return --group.remaining_ == 0 ? group.parent_id_ : TaskId::null;
-    }
-
-    std::tuple<Task<Ts>...> tasks_;
+    Tasks tasks_;
     std::stop_source stop_source_;
-    std::optional<std::stop_callback<GroupStopCallback>> upstream_stop_;
-    TaskId parent_id_{TaskId::null};
+    std::optional<std::stop_callback<ScopeStopCallback>> upstream_stop_;
+    TaskPromiseBase *parent_{nullptr};
     std::size_t remaining_{0};
-    std::optional<std::size_t> winner_;
     std::optional<Result> result_;
     std::exception_ptr exception_;
 };

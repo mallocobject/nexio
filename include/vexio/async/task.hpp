@@ -4,7 +4,6 @@
 #include "vexio/async/task_context.hpp"
 #include "vexio/util/expected.hpp"
 #include "vexio/util/logger.hpp"
-#include "vexio/util/noncopyable.hpp"
 #include <coroutine>
 #include <exception>
 #include <optional>
@@ -18,21 +17,18 @@ namespace vexio::async {
 template <typename T>
 class Task;
 
-namespace detail {
 template <typename T>
-util::Expected<TaskId> submit_task(Loop &loop,
-                                   Task<T> &&task,
-                                   std::stop_token token,
-                                   TaskCompletion completion);
+[[nodiscard]] util::Expected<>
+spawn(Loop &loop, Task<T> task, std::stop_token token = {});
 
+namespace detail {
 template <typename T>
 inline constexpr bool is_expected_result = false;
 
 template <typename T>
 inline constexpr bool is_expected_result<util::Expected<T>> = true;
 
-// Preserve existing Task<util::Expected<T>> signatures without nesting
-// util::Expected.
+// Task<T> 和 Task<Expected<T>> 共享同一种等待结果。
 template <typename T>
 using TaskResult =
     std::conditional_t<is_expected_result<T>, T, util::Expected<T>>;
@@ -48,7 +44,7 @@ struct TaskReturn {
     }
 };
 
-// C++ coroutine promises cannot provide both return_void and return_value.
+// 同一个 promise 不能同时提供 return_void 和 return_value。
 template <>
 struct TaskReturn<void> {
     std::optional<util::Expected<>> value_;
@@ -59,21 +55,12 @@ struct TaskReturn<void> {
 };
 
 template <typename T>
-struct TaskPromise final : TaskContext, TaskReturn<T> {
-    std::exception_ptr exception_;
+struct TaskPromise final : TaskPromiseBase, TaskReturn<T> {
+    TaskPromise() = default;
 
-    auto get_return_object() noexcept -> Task<T>;
-
-    constexpr auto initial_suspend() const noexcept -> std::suspend_always {
-        return {};
-    }
-
-    constexpr auto final_suspend() const noexcept -> std::suspend_always {
-        return {};
-    }
-
-    void unhandled_exception() noexcept {
-        exception_ = std::current_exception();
+    auto get_return_object() noexcept -> Task<T> {
+        handle = std::coroutine_handle<TaskPromise>::from_promise(*this);
+        return Task<T>{*this};
     }
 
     TaskResult<T> &result() noexcept {
@@ -105,8 +92,10 @@ struct TaskPromise final : TaskContext, TaskReturn<T> {
             std::coroutine_handle<TaskPromise> caller) const noexcept {
             auto &promise = caller.promise();
             promise.value_.emplace(util::Unexpected{result.error()});
-            // Loop collects the error and destroys the suspended frame.
-            promise.loop->mark_short_circuited(promise.id);
+            // 短路后由调度器直接完成任务，协程不会再次恢复。
+            VEXIO_ASSERT(promise.state == TaskState::Running,
+                         "only a running task can short circuit");
+            promise.state = TaskState::ShortCircuited;
         }
 
         decltype(auto) await_resume() const noexcept {
@@ -118,63 +107,47 @@ struct TaskPromise final : TaskContext, TaskReturn<T> {
 } // namespace detail
 
 template <typename T = void>
-class [[nodiscard]] Task : util::noncopyable {
+class [[nodiscard]] Task {
   public:
     using promise_type = detail::TaskPromise<T>;
     using result_type = detail::TaskResult<T>;
 
     Task() = default;
-    ~Task() {
-        if (handle_) {
-            handle_.destroy();
-        }
-    }
-
-    Task(Task &&other) noexcept
-        : handle_(std::exchange(other.handle_, nullptr)) {
-    }
-
-    Task &operator=(Task &&other) noexcept {
-        if (&other != this) {
-            if (handle_) {
-                handle_.destroy();
-            }
-            handle_ = std::exchange(other.handle_, nullptr);
-        }
-
-        return *this;
-    }
 
     auto operator co_await() && {
-        return TaskAwaiter{release()};
+        return TaskAwaiter{std::move(frame_)};
     }
 
   private:
     friend promise_type;
-    friend util::Expected<TaskId> detail::submit_task<T>(
-        Loop &, Task<T> &&, std::stop_token, detail::TaskCompletion);
+    friend util::Expected<> spawn<T>(Loop &, Task<T>, std::stop_token);
+    template <typename... Ts>
+    friend class detail::WhenAnyAwaiter;
 
-    explicit Task(std::coroutine_handle<promise_type> handle)
-        : handle_(handle) {
+    explicit Task(promise_type &promise) noexcept : frame_(&promise) {
     }
 
-    detail::CoroutineFrame release() noexcept {
-        const auto handle = std::exchange(handle_, nullptr);
-        return detail::CoroutineFrame{handle.address()};
+    util::Expected<> submit(Loop &loop,
+                            std::stop_token token,
+                            detail::TaskCompletion completion) && noexcept {
+        return loop.submit(std::move(frame_), std::move(token), completion);
     }
 
-    static util::Expected<TaskId> submit(Loop &loop,
-                                         detail::CoroutineFrame frame,
-                                         std::stop_token token,
-                                         detail::TaskCompletion completion) {
-        if (!frame) [[unlikely]] {
-            return util::Unexpected{
-                util::make_error_code(util::Error::EmptyTask)};
+    static util::Expected<> complete_detached(detail::TaskPromiseBase &base,
+                                              void *) noexcept {
+        detail::CoroutineFrame frame{&base};
+        if (!base.started()) {
+            return {};
         }
-        auto handle =
-            std::coroutine_handle<promise_type>::from_address(frame.get());
-        return loop.submit(
-            std::move(frame), handle.promise(), std::move(token), completion);
+        if (base.exception_) [[unlikely]] {
+            std::terminate();
+        }
+        const auto &result = static_cast<promise_type &>(base).result();
+        if (!result &&
+            result.error() != util::make_error_code(util::Error::Cancelled)) {
+            return util::Unexpected{result.error()};
+        }
+        return {};
     }
 
     struct TaskAwaiter {
@@ -182,18 +155,15 @@ class [[nodiscard]] Task : util::noncopyable {
             : frame_(std::move(frame)) {
         }
 
-        auto await_ready() const noexcept -> bool {
+        bool await_ready() const noexcept {
             return false;
         }
 
         template <typename P>
-        bool await_suspend(std::coroutine_handle<P> caller) {
-            auto &parent = caller.promise();
-            const auto submitted = submit(
-                *parent.loop,
-                std::move(frame_),
-                parent.token,
-                detail::TaskCompletion{collect, this, parent.id, cancel});
+        bool await_suspend(std::coroutine_handle<P> caller) noexcept {
+            parent_ = &caller.promise();
+            const auto submitted = Loop::current().submit(
+                std::move(frame_), parent_->token, {complete, this});
             if (!submitted) [[unlikely]] {
                 result_.emplace(util::Unexpected{submitted.error()});
                 return false;
@@ -210,73 +180,37 @@ class [[nodiscard]] Task : util::noncopyable {
         }
 
       private:
-        static void cancel(void *destination) noexcept {
-            auto &awaiter = *static_cast<TaskAwaiter *>(destination);
-            awaiter.result_.emplace(util::Unexpected{
-                util::make_error_code(util::Error::Cancelled)});
-        }
-
-        static util::Expected<> collect(std::coroutine_handle<> frame,
-                                        void *destination) noexcept {
-            auto &awaiter = *static_cast<TaskAwaiter *>(destination);
-            auto handle = std::coroutine_handle<promise_type>::from_address(
-                frame.address());
-
-            auto &promise = handle.promise();
-            if (promise.exception_) [[unlikely]] {
+        static util::Expected<> complete(detail::TaskPromiseBase &base,
+                                         void *context) noexcept {
+            auto &awaiter = *static_cast<TaskAwaiter *>(context);
+            auto &promise = static_cast<promise_type &>(base);
+            if (!promise.started()) {
+                awaiter.result_.emplace(util::Unexpected{
+                    util::make_error_code(util::Error::Cancelled)});
+            } else if (promise.exception_) [[unlikely]] {
                 awaiter.exception_ = std::move(promise.exception_);
             } else {
                 awaiter.result_.emplace(std::move(promise.result()));
             }
 
+            promise.handle.destroy();
+            Loop::current().scheduler_.wake(*awaiter.parent_);
             return {};
         }
 
         detail::CoroutineFrame frame_;
+        detail::TaskPromiseBase *parent_{nullptr};
         std::optional<result_type> result_;
         std::exception_ptr exception_;
     };
 
-    std::coroutine_handle<promise_type> handle_{nullptr};
+    detail::CoroutineFrame frame_;
 };
 
+// 独立任务的取消视为正常结束，其他错误交给 Loop，未捕获的应用异常终止进程。
 template <typename T>
-util::Expected<TaskId> detail::submit_task(Loop &loop,
-                                           Task<T> &&task,
-                                           std::stop_token token,
-                                           TaskCompletion completion) {
-    return Task<T>::submit(loop, task.release(), std::move(token), completion);
-}
-
-// Detached tasks have no awaiting parent. Exceptions terminate the process,
-// explicit errors reach the loop driver, and cancellation is normal completion.
-template <typename T>
-[[nodiscard]] util::Expected<TaskId>
-spawn(Loop &loop, Task<T> task, std::stop_token token = {}) {
-    using Promise = typename Task<T>::promise_type;
-    const auto collect = [](std::coroutine_handle<> frame,
-                            void *) noexcept -> util::Expected<> {
-        const auto handle =
-            std::coroutine_handle<Promise>::from_address(frame.address());
-        auto &promise = handle.promise();
-        if (promise.exception_) [[unlikely]] {
-            std::terminate();
-        }
-        const auto &result = promise.result();
-        if (!result &&
-            result.error() != util::make_error_code(util::Error::Cancelled)) {
-            return util::Unexpected{result.error()};
-        }
-        return {};
-    };
-    return detail::submit_task(loop,
-                               std::move(task),
-                               std::move(token),
-                               detail::TaskCompletion{collect});
-}
-
-template <typename T>
-inline auto detail::TaskPromise<T>::get_return_object() noexcept -> Task<T> {
-    return Task<T>{std::coroutine_handle<TaskPromise>::from_promise(*this)};
+util::Expected<> spawn(Loop &loop, Task<T> task, std::stop_token token) {
+    return std::move(task).submit(
+        loop, std::move(token), {Task<T>::complete_detached, nullptr});
 }
 } // namespace vexio::async

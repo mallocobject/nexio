@@ -9,12 +9,23 @@
 #include <string_view>
 #include <sys/wait.h>
 #include <system_error>
+#include <type_traits>
 #include <unistd.h>
 #include <utility>
 
 using namespace std::chrono_literals;
 
 namespace {
+using vexio::async::Task;
+
+static_assert(!std::is_copy_constructible_v<Task<>>);
+static_assert(!std::is_copy_constructible_v<Task<int>>);
+static_assert(!std::is_copy_assignable_v<Task<>>);
+static_assert(!std::is_copy_assignable_v<Task<int>>);
+
+static_assert(std::movable<Task<>>);
+static_assert(std::movable<Task<int>>);
+
 static_assert(std::same_as<vexio::async::Task<int>::result_type,
                            vexio::util::Expected<int>>);
 static_assert(

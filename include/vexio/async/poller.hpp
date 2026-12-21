@@ -2,14 +2,12 @@
 
 #include "vexio/util/expected.hpp"
 #include "vexio/util/noncopyable.hpp"
-#include <algorithm>
+#include "vexio/util/unique_fd.hpp"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <span>
 #include <sys/epoll.h>
-#include <system_error>
-#include <unistd.h>
 #include <vector>
 
 namespace vexio::async {
@@ -43,70 +41,40 @@ class Poller : util::noncopyable {
         if (epfd_ >= 0) {
             return {};
         }
-        epfd_ = ::epoll_create1(EPOLL_CLOEXEC);
+        events_.resize(64);
+        epfd_.reset(::epoll_create1(EPOLL_CLOEXEC));
         if (epfd_ == -1) {
             return util::Unexpected{util::from_errno(errno)};
         }
         return {};
     }
 
-    ~Poller() {
-        if (epfd_ >= 0) {
-            ::close(epfd_);
-        }
-    }
-
     util::Expected<> add(const FdRegistration &event) {
-        if (evs_.size() <= registered_) {
-            const size_t grow = evs_.size() < 1024
-                                    ? evs_.size() * 2
-                                    : evs_.size() + evs_.size() / 2;
-            evs_.resize(std::max<size_t>(grow, 64));
+        if (registered_ == events_.size()) {
+            const auto size = events_.size();
+            events_.resize(size < 1024 ? size * 2 : size + size / 2);
         }
-
         return ctl(EPOLL_CTL_ADD, event).transform([this]() { ++registered_; });
     }
 
-    util::Expected<> modify(const FdRegistration &event) {
-        return ctl(EPOLL_CTL_MOD, event);
-    }
-
     util::Expected<> remove(const FdRegistration &event) {
-        return ctl(EPOLL_CTL_DEL, event).transform([this]() {
-            this->registered_--;
-        });
+        return ctl(EPOLL_CTL_DEL, event).transform([this]() { --registered_; });
     }
 
-    // The returned view is valid until the next wait() or Poller destruction.
-    auto wait(int timeout_ms) -> util::Expected<std::span<const WaitId>> {
-        if (evs_.empty()) {
-            evs_.resize(64);
-        }
-
-        const int n = ::epoll_wait(
-            epfd_, evs_.data(), static_cast<int>(evs_.size()), timeout_ms);
-
-        if (n == -1) {
+    // 视图借用事件缓冲区，在下次轮询或注册导致扩容前有效。
+    auto wait(int timeout_ms) -> util::Expected<std::span<const epoll_event>> {
+        const int count = ::epoll_wait(epfd_,
+                                       events_.data(),
+                                       static_cast<int>(events_.size()),
+                                       timeout_ms);
+        if (count < 0) {
             if (errno == EINTR) {
                 return {};
             }
             return util::Unexpected{util::from_errno(errno)};
-        } else if (n == 0) {
-            return {};
         }
-
-        const auto count = static_cast<std::size_t>(n);
-        if (ready_.size() < count) {
-            const std::size_t size = ready_.size();
-            const auto grow = size < 1024 ? size * 2 : size + size / 2;
-            ready_.resize(std::max({count, grow, std::size_t{64}}));
-        }
-
-        for (std::size_t i = 0; i < count; ++i) {
-            ready_[i] = static_cast<WaitId>(evs_[i].data.u64);
-        }
-
-        return std::span<const WaitId>{ready_.data(), count};
+        return std::span<const epoll_event>{events_.data(),
+                                            static_cast<std::size_t>(count)};
     }
 
   private:
@@ -122,10 +90,9 @@ class Poller : util::noncopyable {
         return {};
     }
 
-    int epfd_{-1};
-    size_t registered_{0};
-    std::vector<epoll_event> evs_;
-    std::vector<WaitId> ready_;
+    util::UniqueFd epfd_;
+    std::size_t registered_{0};
+    std::vector<epoll_event> events_;
 };
 } // namespace detail
 } // namespace vexio::async

@@ -1,5 +1,6 @@
 #include "vexio/async/io.hpp"
 #include "vexio/async/sleep.hpp"
+#include "vexio/async/when_any.hpp"
 #include "vexio/net/stream.hpp"
 #include "vexio/util/expected.hpp"
 #include "vexio/util/unique_fd.hpp"
@@ -73,24 +74,16 @@ Expected<T> run(Task<Expected<T>> task) {
     return std::move(result.value());
 }
 
-Task<> cancel_if_pending(vexio::async::TaskId id,
-                         const std::optional<Expected<>> &result,
-                         bool &cancelled) {
-    require(co_await vexio::async::sleep_for(100ms), "stream test timer");
-    if (!result) {
-        cancelled = Loop::current().cancel(id);
-    }
+Task<Expected<>> race_timeout(Task<Expected<>> task, bool &cancelled) {
+    std::optional<Expected<>> result;
+    auto race = co_await vexio::async::when_any(
+        capture(std::move(task), result), vexio::async::sleep_for(100ms));
+    cancelled = require(std::move(race), "stream timeout race").index() == 1;
+    co_return std::move(result.value());
 }
 
 Expected<> run_with_cancellation(Task<Expected<>> task, bool &cancelled) {
-    auto &loop = Loop::current();
-    std::optional<Expected<>> result;
-    const auto id = require(
-        vexio::async::spawn(loop, capture(std::move(task), result)), "spawn");
-    require(vexio::async::spawn(loop, cancel_if_pending(id, result, cancelled)),
-            "spawn");
-    require(loop.run(), "Loop::run");
-    return std::move(result.value());
+    return run(race_timeout(std::move(task), cancelled));
 }
 
 void send_exact(int fd, std::string_view data) {

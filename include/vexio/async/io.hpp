@@ -48,9 +48,8 @@ struct FdAwaiter {
 
     template <typename P>
     bool await_suspend(std::coroutine_handle<P> handle) {
-        const auto &task = handle.promise();
-        return task.loop->wait_for_fd(
-            task,
+        return Loop::current().reactor_.wait(
+            handle.promise(),
             FdRegistration{.fd_ = fd_, .flags_ = EventType | EPOLLONESHOT},
             result_);
     }
