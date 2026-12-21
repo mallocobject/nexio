@@ -51,10 +51,11 @@ struct TaskPromiseBase {
 
   private:
     friend class Scheduler;
+    friend class GlobalQueue;
 
     TaskPromiseBase *prev_active{nullptr};
     TaskPromiseBase *next_active{nullptr};
-    TaskPromiseBase *next_ready{nullptr};
+    TaskPromiseBase *next_global{nullptr};
 };
 
 struct CoroutineFrameDeleter {

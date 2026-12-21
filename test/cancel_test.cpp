@@ -1,5 +1,6 @@
 #include "vexio/async/io.hpp"
 #include "vexio/async/loop.hpp"
+#include "vexio/async/scheduler.hpp"
 #include "vexio/async/sleep.hpp"
 #include "vexio/async/task.hpp"
 #include "vexio/async/when_any.hpp"
@@ -111,10 +112,7 @@ void test_large_first_ready_batch(vexio::async::Loop &loop) {
         require_spawn(loop,
                       read_branch(sockets[i].fds[0], bytes[i], results[i]));
     }
-    check(loop.run_once().has_value(),
-          "Loop::run_once failed"); // Start the parents.
-    check(loop.run_once().has_value(),
-          "Loop::run_once failed"); // Register the fd waits.
+    check(loop.run_once() && !loop.empty(), "could not register fd waits");
 
     for (auto &pair : sockets) {
         check(::write(pair.fds[1], "v", 1) == 1, "socket write failed");
@@ -156,8 +154,7 @@ void test_external_stop(async::Loop &loop) {
     vexio::util::Expected<size_t> result;
     require_spawn(
         loop, read_branch(pair.fds[0], byte, result), source.get_token());
-    check(loop.run_once().has_value() && loop.run_once().has_value(),
-          "could not register child wait");
+    check(loop.run_once() && !loop.empty(), "could not register child wait");
     check(::write(pair.fds[1], "x", 1) == 1, "socket write failed");
     check(source.request_stop() && !source.request_stop(),
           "stop was not idempotent");
@@ -190,9 +187,7 @@ void test_remote_stop() {
         require_spawn(loop, check_scope_token(token, timer), token);
         require_spawn(loop, wait_for_scope_stop(nested), token);
         // Register the read, the timer and the inner when_any waits.
-        for (int i = 0; i < 3; ++i) {
-            check(loop.run_once().has_value(), "could not register waits");
-        }
+        check(loop.run_once() && !loop.empty(), "could not register waits");
         ready.arrive_and_wait();
         check(loop.run().has_value() && loop.empty(),
               "remote stop leaked tasks");
@@ -240,35 +235,50 @@ async::Task<> test_cancel_second_wait() {
           "cancellation did not target the second wait");
 }
 
-async::Task<> send_byte(int fd) {
+enum class SignalState { Initial, Written, Won };
+
+async::Task<> send_byte(int fd, SignalState &state) {
     check(::write(fd, "v", 1) == 1, "socket write failed");
+    state = SignalState::Written;
     co_return;
 }
 
-async::Task<> signal_reader(int fd, bool poll_before_win) {
-    if (poll_before_win) {
-        // The child writes after read registration. Its parent is already
-        // queued when the next poll makes the reader ready.
-        co_awaits send_byte(fd);
-    } else {
-        // Win immediately after the write, before epoll reports readiness.
-        co_awaits async::sleep_for(0ns);
-        check(::write(fd, "v", 1) == 1, "socket write failed");
-    }
+async::Task<> signal_reader(int fd, SignalState &state) {
+    co_awaits send_byte(fd, state);
+    state = SignalState::Won;
 }
 
-async::Task<> test_read_cancellation(bool poll_before_win) {
+async::Task<> race_read(SignalState &state) {
     SocketPair sockets;
     vexio::util::Expected<size_t> result;
     char byte{};
-    auto race = co_await async::when_any(
-        read_branch(sockets.fds[0], byte, result),
-        signal_reader(sockets.fds[1], poll_before_win));
+    auto race =
+        co_await async::when_any(read_branch(sockets.fds[0], byte, result),
+                                 signal_reader(sockets.fds[1], state));
     check(race && race->index() == 1 && cancelled(result),
           "reader did not observe scope cancellation");
     auto retry = co_await async::read(sockets.fds[0], &byte, 1);
     check(retry && *retry == 1 && byte == 'v',
           "cancelled read consumed data or retained its registration");
+}
+
+void test_read_cancellation(async::Loop &loop, bool poll_before_win) {
+    bool started = false;
+    if (poll_before_win) {
+        // Reserve the last five dispatches for the race, its two branches,
+        // read registration and the write. The winner resumes after epoll.
+        for (std::size_t i = 5; i < async::detail::Scheduler::budget; ++i) {
+            require_spawn(loop, mark_started(started));
+        }
+    }
+    auto state = SignalState::Initial;
+    require_spawn(loop, race_read(state));
+    const auto expected =
+        poll_before_win ? SignalState::Written : SignalState::Won;
+    check(loop.run_once() && state == expected,
+          "wrong read cancellation timing");
+    check(loop.run() && loop.empty() && state == SignalState::Won,
+          "read cancellation did not finish");
 }
 
 async::Task<> test_write_cancellation() {
@@ -294,10 +304,10 @@ int main() {
     test_large_first_ready_batch(loop);
     test_external_stop(loop);
     test_remote_stop();
+    test_read_cancellation(loop, false);
+    test_read_cancellation(loop, true);
     require_spawn(loop, test_scope_inheritance());
     require_spawn(loop, test_cancel_second_wait());
-    require_spawn(loop, test_read_cancellation(false));
-    require_spawn(loop, test_read_cancellation(true));
     require_spawn(loop, test_write_cancellation());
     check(loop.run().has_value() && loop.empty(),
           "scope cancellation leaked tasks");

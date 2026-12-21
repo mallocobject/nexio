@@ -5,6 +5,9 @@ target_link_libraries(test PRIVATE vexio::vexio)
 target_compile_definitions(test PRIVATE
 LOG_PATH="${CMAKE_CURRENT_SOURCE_DIR}/logs/")
 
+add_executable(ready_queue_test ready_queue_test.cpp)
+target_link_libraries(ready_queue_test PRIVATE vexio::vexio)
+
 find_package(Threads REQUIRED)
 add_executable(cancel_test cancel_test.cpp)
 target_link_libraries(cancel_test PRIVATE vexio::vexio Threads::Threads)

@@ -170,9 +170,7 @@ void test_read_wait_and_reuse() {
         std::optional<Expected<std::size_t>> result;
         require(vexio::async::spawn(loop, capture(stream.read(), result)),
                 "spawn");
-        require(loop.run_once(), "Loop::run_once"); // Submit Stream::read().
-        require(loop.run_once(),
-                "Loop::run_once"); // Let it register its fd wait.
+        require(loop.run_once(), "Loop::run_once"); // Register the read wait.
         const bool waited = !result;
         send_exact(sockets[1].get(), text);
         require(loop.run(), "Loop::run");

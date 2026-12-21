@@ -133,9 +133,8 @@ void test_discard_pending(async::Loop &loop, int fd) {
               .has_value(),
           "scope submission failed");
     // Start the parent, the branches and the nested read.
-    for (int i = 0; i < 3; ++i) {
-        check(loop.run_once().has_value(), "wait registration failed");
-    }
+    check(loop.run_once() && !scope_destroyed && !loop.empty(),
+          "wait registration failed");
     check(
         async::spawn(loop, delay(1h, FrameGuard{queued_destroyed})).has_value(),
         "queued task submission failed");

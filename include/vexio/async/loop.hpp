@@ -73,6 +73,7 @@ class Loop : util::noncopyable {
         return drive(RunMode::UntilEmpty);
     }
 
+    // 有活跃任务时轮询一次 I/O，再按调度预算执行就绪任务，含本轮新增任务。
     [[nodiscard]] util::Expected<> run_once() {
         return drive(RunMode::Once);
     }

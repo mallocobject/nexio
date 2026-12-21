@@ -1,8 +1,10 @@
 #pragma once
 
+#include "vexio/async/ready_queue.hpp"
 #include "vexio/async/task_context.hpp"
 #include "vexio/util/logger.hpp"
 #include "vexio/util/noncopyable.hpp"
+#include <cstddef>
 #include <stop_token>
 #include <utility>
 
@@ -10,6 +12,10 @@ namespace vexio::async::detail {
 // 活跃链表拥有所有已提交的帧，就绪队列只借用其中可运行的任务。
 class Scheduler : util::noncopyable {
   public:
+    static constexpr std::size_t budget = 256;
+    static constexpr std::size_t global_queue_interval = 2;
+    static_assert(global_queue_interval > 1);
+
     ~Scheduler() {
         clear();
     }
@@ -19,7 +25,7 @@ class Scheduler : util::noncopyable {
     }
 
     bool has_ready() const noexcept {
-        return ready_head_ != nullptr;
+        return !local_.empty() || !global_.empty();
     }
 
     void submit(CoroutineFrame frame,
@@ -35,25 +41,20 @@ class Scheduler : util::noncopyable {
             active_->prev_active = &task;
         }
         active_ = frame.release();
-        enqueue(task);
+        local_.push(task, global_);
     }
 
     void wake(TaskPromiseBase &task) noexcept {
         VEXIO_ASSERT(task.state == TaskState::Waiting,
                      "waking an inactive task");
         task.state = TaskState::Ready;
-        enqueue(task);
+        local_.push(task, global_);
     }
 
     util::Expected<> run_ready() {
-        // 本轮新增的任务留到下一次 I/O 轮询后再执行。
-        const auto *last = ready_tail_;
-        while (ready_head_) {
-            auto &task = dequeue();
-            // run_task 可能销毁本轮最后一个协程帧。
-            const bool end_of_batch = &task == last;
-            auto result = run_task(task);
-            if (!result || end_of_batch) {
+        // 新提交和唤醒的任务可在本轮执行，预算耗尽后交回 Reactor 轮询。
+        for (std::size_t i = 0; i < budget && has_ready(); ++i) {
+            if (auto result = run_task(next_task()); !result) [[unlikely]] {
                 return result;
             }
         }
@@ -62,7 +63,9 @@ class Scheduler : util::noncopyable {
 
     void clear() noexcept {
         // 逆提交顺序释放，保证子任务先于父帧中的等待对象销毁。
-        ready_head_ = ready_tail_ = nullptr;
+        local_.clear();
+        global_.clear();
+        tick_ = 0;
         while (active_) {
             auto &task = *active_;
             unlink(task);
@@ -71,22 +74,15 @@ class Scheduler : util::noncopyable {
     }
 
   private:
-    void enqueue(TaskPromiseBase &task) noexcept {
-        if (ready_tail_) {
-            ready_tail_->next_ready = &task;
-        } else {
-            ready_head_ = &task;
+    TaskPromiseBase &next_task() noexcept {
+        // 跨轮次计数。本地持续繁忙时也让全局队头获得执行机会。
+        if (++tick_ == global_queue_interval) {
+            tick_ = 0;
+            if (!global_.empty()) {
+                return global_.pop_front();
+            }
         }
-        ready_tail_ = &task;
-    }
-
-    TaskPromiseBase &dequeue() noexcept {
-        auto &task = *ready_head_;
-        ready_head_ = std::exchange(task.next_ready, nullptr);
-        if (!ready_head_) {
-            ready_tail_ = nullptr;
-        }
-        return task;
+        return *local_.pop(global_);
     }
 
     void unlink(TaskPromiseBase &task) noexcept {
@@ -118,7 +114,8 @@ class Scheduler : util::noncopyable {
     }
 
     TaskPromiseBase *active_{nullptr};
-    TaskPromiseBase *ready_head_{nullptr};
-    TaskPromiseBase *ready_tail_{nullptr};
+    LocalQueue local_;
+    GlobalQueue global_;
+    std::size_t tick_{0};
 };
 } // namespace vexio::async::detail

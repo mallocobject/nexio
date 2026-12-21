@@ -219,8 +219,8 @@ void test_poll_failure() {
 void test_server_poll_failure() {
     auto &loop = Loop::current();
     TestServer server;
-    // First run the listener wrapper, then register the actual accept wait.
-    polls_before_failure = 2;
+    // The wrapper and the listener register the accept wait in one round.
+    polls_before_failure = 1;
     auto result = server.listen(0).start();
     check(!result && result.error() == std::errc::io_error,
           "Server::start lost the poll error");
