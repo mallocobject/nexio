@@ -3,3 +3,7 @@ build/
 *.log
 .vscode/
 zedio/
+ssh-deploy-run/
+.env
+.env.*
+/ssh-deploy.json
