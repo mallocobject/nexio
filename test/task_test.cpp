@@ -102,12 +102,12 @@ vexio::async::Task<> sleep_task1() {
 
 int main() {
     auto &loop = vexio::async::Loop::current();
-    if (auto submitted = vexio::async::spawn(loop, sleep_task1()); !submitted) {
+    if (auto submitted = vexio::async::spawn(sleep_task1()); !submitted) {
         vexio::util::LOG_ERROR("spawn failed: {}", submitted.error().message());
         return 1;
     }
-    if (auto result = loop.run(); !result) {
-        vexio::util::LOG_ERROR("Loop::run failed: {}",
+    if (auto result = loop.run_until_idle(); !result) {
+        vexio::util::LOG_ERROR("Loop::run_until_idle failed: {}",
                                result.error().message());
         return 1;
     }

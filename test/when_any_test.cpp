@@ -118,30 +118,33 @@ async::Task<> pending_scope(int fd, bool &destroyed) {
     } guard{reader, timer, destroyed};
     char byte{};
     bool cancelled = false;
-    (void)co_await async::when_any(
+    auto result = co_await async::when_any(
         read_loser(fd, byte, cancelled, FrameGuard{reader}),
         delay(1h, FrameGuard{timer}));
-    throw std::runtime_error("discarded task was resumed");
+    check(cancelled && !result &&
+              result.error() ==
+                  vexio::util::make_error_code(vexio::util::Error::Cancelled),
+          "cancelled scope did not resume normally");
 }
 
-void test_discard_pending(async::Loop &loop, int fd) {
+void test_cancel_pending(async::Loop &loop, int fd) {
     bool scope_destroyed = false;
     bool queued_destroyed = false;
     std::stop_source source;
-    check(async::spawn(
-              loop, pending_scope(fd, scope_destroyed), source.get_token())
+    check(async::spawn(pending_scope(fd, scope_destroyed), source.get_token())
               .has_value(),
           "scope submission failed");
     // Start the parent, the branches and the nested read.
     check(loop.run_once() && !scope_destroyed && !loop.empty(),
           "wait registration failed");
-    check(
-        async::spawn(loop, delay(1h, FrameGuard{queued_destroyed})).has_value(),
-        "queued task submission failed");
-    loop.discard_pending();
-    check(scope_destroyed && queued_destroyed && loop.empty(),
-          "discard lost a frame or released a parent before its children");
+    check(async::spawn(delay(1h, FrameGuard{queued_destroyed}),
+                       source.get_token())
+              .has_value(),
+          "queued task submission failed");
     source.request_stop();
+    check(loop.run_until_idle() && scope_destroyed && queued_destroyed &&
+              loop.empty(),
+          "cancellation lost a frame or released a parent before its children");
 }
 
 vexio::async::Task<> test_immediate_winner() {
@@ -343,37 +346,37 @@ async::Task<> test_scope_stop() {
 
 int main() {
     auto &loop = vexio::async::Loop::current();
-    const auto empty = vexio::async::spawn(loop, vexio::async::Task<>{});
+    const auto empty = vexio::async::spawn(vexio::async::Task<>{});
     check(!empty && empty.error() == vexio::util::make_error_code(
                                          vexio::util::Error::EmptyTask),
           "spawn did not report an empty task");
-    const auto submitted = vexio::async::spawn(loop, test_await_empty_task());
+    const auto submitted = vexio::async::spawn(test_await_empty_task());
     check(submitted.has_value(), "spawn failed");
-    check(vexio::async::spawn(loop, test_immediate_winner()).has_value(),
+    check(vexio::async::spawn(test_immediate_winner()).has_value(),
           "spawn failed");
-    check(vexio::async::spawn(loop, test_winner_failure()).has_value(),
+    check(vexio::async::spawn(test_winner_failure()).has_value(),
           "spawn failed");
-    check(vexio::async::spawn(loop, test_partial_submission()).has_value(),
+    check(vexio::async::spawn(test_partial_submission()).has_value(),
           "spawn failed");
-    check(async::spawn(loop, test_nested_winner()).has_value(), "spawn failed");
-    check(async::spawn(loop, test_outer_timeout()).has_value(), "spawn failed");
-    check(loop.run().has_value(), "Loop::run failed");
+    check(async::spawn(test_nested_winner()).has_value(), "spawn failed");
+    check(async::spawn(test_outer_timeout()).has_value(), "spawn failed");
+    check(loop.run_until_idle().has_value(), "Loop::run_until_idle failed");
 
     int fds[2];
     check(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) == 0,
           "socketpair failed");
-    test_discard_pending(loop, fds[0]);
-    check(
-        vexio::async::spawn(loop, test_timer_wins(fds[0], fds[1])).has_value(),
-        "spawn failed");
-    check(loop.run().has_value(), "Loop::run failed");
-    check(async::spawn(loop, test_mixed_awaitables(fds[0], fds[1])).has_value(),
+    test_cancel_pending(loop, fds[0]);
+    check(vexio::async::spawn(test_timer_wins(fds[0], fds[1])).has_value(),
           "spawn failed");
-    check(loop.run().has_value() && loop.empty(), "mixed race did not finish");
+    check(loop.run_until_idle().has_value(), "Loop::run_until_idle failed");
+    check(async::spawn(test_mixed_awaitables(fds[0], fds[1])).has_value(),
+          "spawn failed");
+    check(loop.run_until_idle().has_value() && loop.empty(),
+          "mixed race did not finish");
     ::close(fds[0]);
     ::close(fds[1]);
 
-    check(async::spawn(loop, test_scope_stop()).has_value(), "spawn failed");
-    check(loop.run().has_value() && loop.empty(),
+    check(async::spawn(test_scope_stop()).has_value(), "spawn failed");
+    check(loop.run_until_idle().has_value() && loop.empty(),
           "nested cancellation leaked tasks");
 }

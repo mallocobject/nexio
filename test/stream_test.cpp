@@ -68,9 +68,8 @@ template <typename T>
 Expected<T> run(Task<Expected<T>> task) {
     auto &loop = Loop::current();
     std::optional<Expected<T>> result;
-    require(vexio::async::spawn(loop, capture(std::move(task), result)),
-            "spawn");
-    require(loop.run(), "Loop::run");
+    require(vexio::async::spawn(capture(std::move(task), result)), "spawn");
+    require(loop.run_until_idle(), "Loop::run_until_idle");
     return std::move(result.value());
 }
 
@@ -168,12 +167,11 @@ void test_read_wait_and_reuse() {
     auto &loop = Loop::current();
     for (const auto text : {"first"sv, "second"sv}) {
         std::optional<Expected<std::size_t>> result;
-        require(vexio::async::spawn(loop, capture(stream.read(), result)),
-                "spawn");
+        require(vexio::async::spawn(capture(stream.read(), result)), "spawn");
         require(loop.run_once(), "Loop::run_once"); // Register the read wait.
         const bool waited = !result;
         send_exact(sockets[1].get(), text);
-        require(loop.run(), "Loop::run");
+        require(loop.run_until_idle(), "Loop::run_until_idle");
         check(waited, "read finished before the peer provided data");
         check(require(std::move(result.value()), "read after wait") ==
                       text.size() &&
@@ -241,11 +239,10 @@ void test_large_write(bool vectored) {
     std::optional<Expected<>> result;
     auto &loop = Loop::current();
     auto task = vectored ? stream.write_many(parts) : stream.write(expected);
-    require(vexio::async::spawn(loop, capture(std::move(task), result)),
+    require(vexio::async::spawn(capture(std::move(task), result)), "spawn");
+    require(vexio::async::spawn(drain_exact(sockets[1].get(), output)),
             "spawn");
-    require(vexio::async::spawn(loop, drain_exact(sockets[1].get(), output)),
-            "spawn");
-    require(loop.run(), "Loop::run");
+    require(loop.run_until_idle(), "Loop::run_until_idle");
     require(std::move(result.value()), "write with backpressure");
     check(output == expected && stream.write_buf.readable_bytes() == 0,
           "backpressure changed or lost data");
@@ -292,11 +289,9 @@ void test_send_file() {
     std::optional<Expected<>> result;
     auto &loop = Loop::current();
     auto task = stream.send_file(std::move(file), data.size());
-    require(vexio::async::spawn(loop, capture(std::move(task), result)),
-            "spawn");
-    require(vexio::async::spawn(loop, drain_exact(sockets[1], output)),
-            "spawn");
-    require(loop.run(), "Loop::run");
+    require(vexio::async::spawn(capture(std::move(task), result)), "spawn");
+    require(vexio::async::spawn(drain_exact(sockets[1], output)), "spawn");
+    require(loop.run_until_idle(), "Loop::run_until_idle");
     require(std::move(result.value()), "send_file with backpressure");
     check(output == "head" + data && recv_available(sockets[1]).empty(),
           "send_file sent incorrect bytes");
@@ -381,11 +376,10 @@ void test_half_close_flushes_pending_data() {
     std::string output(expected.size(), '\0');
     std::optional<Expected<>> result;
     auto &loop = Loop::current();
-    require(vexio::async::spawn(loop, capture(stream.shutdown(), result)),
+    require(vexio::async::spawn(capture(stream.shutdown(), result)), "spawn");
+    require(vexio::async::spawn(drain_exact(sockets[1].get(), output)),
             "spawn");
-    require(vexio::async::spawn(loop, drain_exact(sockets[1].get(), output)),
-            "spawn");
-    require(loop.run(), "Loop::run");
+    require(loop.run_until_idle(), "Loop::run_until_idle");
     require(std::move(result.value()), "flush and half-close");
     check(output == expected, "peer did not receive all data before EOF");
     expect_eof(sockets[1].get());
@@ -437,9 +431,8 @@ void test_tcp_loopback() {
 
     std::string reply(5, '\0');
     auto &loop = Loop::current();
-    require(vexio::async::spawn(loop, drain_exact(client.get(), reply)),
-            "spawn");
-    require(loop.run(), "Loop::run");
+    require(vexio::async::spawn(drain_exact(client.get(), reply)), "spawn");
+    require(loop.run_until_idle(), "Loop::run_until_idle");
     check(reply == "reply", "bad TCP reply");
     wait_ready(client.get(), POLLIN);
     expect_eof(client.get());

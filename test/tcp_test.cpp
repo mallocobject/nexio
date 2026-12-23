@@ -250,10 +250,9 @@ void test_loopback() {
           "connected endpoints disagree with listener address");
 
     auto &loop = vexio::async::Loop::current();
-    require(
-        vexio::async::spawn(loop, exchange_data(client.get(), server.get())),
-        "spawn");
-    require(loop.run(), "Loop::run");
+    require(vexio::async::spawn(exchange_data(client.get(), server.get())),
+            "spawn");
+    require(loop.run_until_idle(), "Loop::run_until_idle");
 }
 
 void test_connection_refused() {

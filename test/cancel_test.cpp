@@ -6,6 +6,7 @@
 #include "vexio/async/when_any.hpp"
 #include "vexio/util/expected.hpp"
 #include <array>
+#include <atomic>
 #include <barrier>
 #include <cerrno>
 #include <chrono>
@@ -23,8 +24,7 @@ using namespace std::chrono_literals;
 namespace {
 namespace async = vexio::async;
 
-static_assert(std::same_as<decltype(async::spawn(async::Loop::current(),
-                                                 async::Task<>{})),
+static_assert(std::same_as<decltype(async::spawn(async::Task<>{})),
                            vexio::util::Expected<>>);
 
 void check(bool condition, const char *message) {
@@ -34,10 +34,8 @@ void check(bool condition, const char *message) {
 }
 
 template <typename T>
-void require_spawn(vexio::async::Loop &loop,
-                   vexio::async::Task<T> task,
-                   std::stop_token token = {}) {
-    auto result = vexio::async::spawn(loop, std::move(task), std::move(token));
+void require_spawn(vexio::async::Task<T> task, std::stop_token token = {}) {
+    auto result = vexio::async::spawn(std::move(task), std::move(token));
     check(result.has_value(), "spawn failed");
 }
 
@@ -66,30 +64,35 @@ vexio::async::Task<int> mark_started(bool &started) {
     co_return 42;
 }
 
-async::Task<> check_child(std::size_t &completed) {
+async::Task<> check_child(std::atomic<std::size_t> &completed) {
     bool started = false;
     auto result = co_await mark_started(started);
     check(started && result && *result == 42, "child result lost");
     ++completed;
 }
 
-void test_independent_loops() {
+void test_concurrent_loops() {
     constexpr std::size_t thread_count = 4;
     constexpr std::size_t tasks_per_thread = 256;
     std::barrier start{static_cast<std::ptrdiff_t>(thread_count)};
+    std::array<std::atomic<std::size_t>, thread_count> completed{};
     std::array<std::jthread, thread_count> threads;
-    for (auto &thread : threads) {
-        thread = std::jthread([&start] {
+    for (std::size_t index = 0; index < thread_count; ++index) {
+        threads[index] = std::jthread([&, index] {
             auto &loop = async::Loop::current();
-            std::size_t completed = 0;
             start.arrive_and_wait();
             for (std::size_t i = 0; i < tasks_per_thread; ++i) {
-                require_spawn(loop, check_child(completed));
+                require_spawn(check_child(completed[index]));
             }
-            check(loop.run().has_value() && loop.empty() &&
-                      completed == tasks_per_thread,
-                  "loop did not resume every parent exactly once");
+            check(loop.run_until_idle() && loop.empty(),
+                  "loop failed to drain");
         });
+    }
+    for (auto &thread : threads) {
+        thread.join();
+    }
+    for (auto &count : completed) {
+        check(count == tasks_per_thread, "lost or duplicated parent");
     }
 }
 
@@ -109,22 +112,30 @@ void test_large_first_ready_batch(vexio::async::Loop &loop) {
     std::array<char, count> bytes{};
     std::array<vexio::util::Expected<size_t>, count> results;
     for (std::size_t i = 0; i < count; ++i) {
-        require_spawn(loop,
-                      read_branch(sockets[i].fds[0], bytes[i], results[i]));
+        require_spawn(read_branch(sockets[i].fds[0], bytes[i], results[i]));
     }
     check(loop.run_once() && !loop.empty(), "could not register fd waits");
 
     for (auto &pair : sockets) {
         check(::write(pair.fds[1], "v", 1) == 1, "socket write failed");
     }
-    check(loop.run().has_value(), "Loop::run failed");
+    check(loop.run_until_idle().has_value(), "Loop::run_until_idle failed");
     for (std::size_t i = 0; i < count; ++i) {
         check(results[i] && *results[i] == 1 && bytes[i] == 'v',
               "large ready batch lost a read");
     }
 }
 
-async::Task<> await_queued_child(bool &started, bool &skipped) {
+async::Task<> await_queued_child(
+    bool &started,
+    bool &skipped,
+    std::size_t depth = async::detail::Scheduler::run_next_limit) {
+    // Use up the continuation budget so the sibling can win before the leaf
+    // runs.
+    if (depth) {
+        co_awaits await_queued_child(started, skipped, depth - 1);
+        co_return;
+    }
     skipped = cancelled(co_await mark_started(started));
 }
 
@@ -142,26 +153,28 @@ async::Task<> nested_wait(bool &observed) {
 void test_external_stop(async::Loop &loop) {
     std::stop_source source;
     bool started = false;
-    require_spawn(loop, mark_started(started), source.get_token());
+    require_spawn(mark_started(started), source.get_token());
     check(source.request_stop(), "first stop failed");
-    check(loop.run().has_value() && !started, "stopped task was started");
-    require_spawn(loop, mark_started(started), source.get_token());
-    check(loop.run().has_value() && !started, "pre-stopped token was ignored");
+    check(loop.run_until_idle().has_value() && !started,
+          "stopped task was started");
+    require_spawn(mark_started(started), source.get_token());
+    check(loop.run_until_idle().has_value() && !started,
+          "pre-stopped token was ignored");
 
     source = std::stop_source{};
     SocketPair pair;
     char byte{};
     vexio::util::Expected<size_t> result;
-    require_spawn(
-        loop, read_branch(pair.fds[0], byte, result), source.get_token());
+    require_spawn(read_branch(pair.fds[0], byte, result), source.get_token());
     check(loop.run_once() && !loop.empty(), "could not register child wait");
     check(::write(pair.fds[1], "x", 1) == 1, "socket write failed");
     check(source.request_stop() && !source.request_stop(),
           "stop was not idempotent");
-    check(loop.run().has_value() && cancelled(result),
+    check(loop.run_until_idle().has_value() && cancelled(result),
           "child read ignored stop");
-    require_spawn(loop, read_branch(pair.fds[0], byte, result));
-    check(loop.run().has_value() && result && *result == 1 && byte == 'x',
+    require_spawn(read_branch(pair.fds[0], byte, result));
+    check(loop.run_until_idle().has_value() && result && *result == 1 &&
+              byte == 'x',
           "stopped read consumed data or retained its fd registration");
 }
 
@@ -175,30 +188,38 @@ async::Task<> wait_for_scope_stop(bool &observed) {
 void test_remote_stop() {
     std::stop_source source;
     std::barrier ready{3};
-    auto worker = [&] {
-        auto &loop = async::Loop::current();
+    struct State {
         SocketPair pair;
         char byte{};
         vexio::util::Expected<size_t> result;
         bool timer = false;
         bool nested = false;
-        auto token = source.get_token();
-        require_spawn(loop, read_branch(pair.fds[0], byte, result), token);
-        require_spawn(loop, check_scope_token(token, timer), token);
-        require_spawn(loop, wait_for_scope_stop(nested), token);
-        // Register the read, the timer and the inner when_any waits.
-        check(loop.run_once() && !loop.empty(), "could not register waits");
-        ready.arrive_and_wait();
-        check(loop.run().has_value() && loop.empty(),
-              "remote stop leaked tasks");
-        check(cancelled(result) && timer && nested,
-              "remote stop missed a child, timer or nested scope");
     };
-    std::jthread first(worker);
-    std::jthread second(worker);
+    std::array<State, 2> states;
+    auto worker = [&](std::size_t index) {
+        auto &loop = async::Loop::current();
+        auto &[pair, byte, result, timer, nested] = states[index];
+        auto token = source.get_token();
+        require_spawn(read_branch(pair.fds[0], byte, result), token);
+        require_spawn(check_scope_token(token, timer), token);
+        require_spawn(wait_for_scope_stop(nested), token);
+        // Register the read, the timer and the inner when_any waits.
+        check(loop.run_once().has_value(), "could not register waits");
+        ready.arrive_and_wait();
+        check(loop.run_until_idle().has_value() && loop.empty(),
+              "remote stop leaked tasks");
+    };
+    std::jthread first(worker, 0);
+    std::jthread second(worker, 1);
     ready.arrive_and_wait();
     std::this_thread::sleep_for(10ms);
     check(source.request_stop(), "remote stop failed");
+    first.join();
+    second.join();
+    for (auto &state : states) {
+        check(cancelled(state.result) && state.timer && state.nested,
+              "remote stop missed a child, timer or nested scope");
+    }
 }
 
 async::Task<> test_scope_inheritance() {
@@ -268,16 +289,16 @@ void test_read_cancellation(async::Loop &loop, bool poll_before_win) {
         // Reserve the last five dispatches for the race, its two branches,
         // read registration and the write. The winner resumes after epoll.
         for (std::size_t i = 5; i < async::detail::Scheduler::budget; ++i) {
-            require_spawn(loop, mark_started(started));
+            require_spawn(mark_started(started));
         }
     }
     auto state = SignalState::Initial;
-    require_spawn(loop, race_read(state));
+    require_spawn(race_read(state));
     const auto expected =
         poll_before_win ? SignalState::Written : SignalState::Won;
     check(loop.run_once() && state == expected,
           "wrong read cancellation timing");
-    check(loop.run() && loop.empty() && state == SignalState::Won,
+    check(loop.run_until_idle() && loop.empty() && state == SignalState::Won,
           "read cancellation did not finish");
 }
 
@@ -299,16 +320,16 @@ async::Task<> test_write_cancellation() {
 
 int main() {
     ::alarm(15);
-    test_independent_loops();
+    test_concurrent_loops();
     auto &loop = async::Loop::current();
     test_large_first_ready_batch(loop);
     test_external_stop(loop);
     test_remote_stop();
     test_read_cancellation(loop, false);
     test_read_cancellation(loop, true);
-    require_spawn(loop, test_scope_inheritance());
-    require_spawn(loop, test_cancel_second_wait());
-    require_spawn(loop, test_write_cancellation());
-    check(loop.run().has_value() && loop.empty(),
+    require_spawn(test_scope_inheritance());
+    require_spawn(test_cancel_second_wait());
+    require_spawn(test_write_cancellation());
+    check(loop.run_until_idle().has_value() && loop.empty(),
           "scope cancellation leaked tasks");
 }

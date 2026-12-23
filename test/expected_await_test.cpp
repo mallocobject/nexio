@@ -3,6 +3,7 @@
 #include "vexio/vexio.hpp"
 #include <chrono>
 #include <concepts>
+#include <coroutine>
 #include <exception>
 #include <memory>
 #include <stdexcept>
@@ -17,6 +18,34 @@ using namespace std::chrono_literals;
 
 namespace {
 using vexio::async::Task;
+
+struct ThrowingMove {
+    ThrowingMove() = default;
+    ThrowingMove(ThrowingMove &&) noexcept(false);
+};
+
+template <typename T>
+struct ReadyValue : std::suspend_never {
+    T await_resume() const {
+        return {};
+    }
+};
+
+template <typename T>
+concept ValidTask = requires { typename Task<T>; };
+
+template <typename T>
+concept ValidBranch = requires { vexio::async::when_any(ReadyValue<T>{}); };
+
+static_assert(ValidTask<void>);
+static_assert(ValidTask<vexio::util::Expected<>>);
+static_assert(ValidTask<std::unique_ptr<int>>);
+static_assert(ValidTask<vexio::util::Expected<std::unique_ptr<int>>>);
+static_assert(!ValidTask<ThrowingMove>);
+static_assert(!ValidTask<vexio::util::Expected<ThrowingMove>>);
+static_assert(ValidBranch<std::unique_ptr<int>>);
+static_assert(!ValidBranch<ThrowingMove>);
+static_assert(!ValidBranch<vexio::util::Expected<ThrowingMove>>);
 
 static_assert(!std::is_copy_constructible_v<Task<>>);
 static_assert(!std::is_copy_constructible_v<Task<int>>);
@@ -110,18 +139,18 @@ vexio::async::Task<> check_child_exception() {
 
 void test_detached_exception() {
     // Isolate termination from the test runner and distinguish it from an
-    // exception escaping Loop::run().
+    // exception escaping Loop::run_until_idle().
     const auto child = ::fork();
     check(child >= 0, "fork failed");
     if (child == 0) {
         auto &loop = vexio::async::Loop::current();
         bool destroyed = false;
-        if (!vexio::async::spawn(loop, throw_in_task(destroyed))) {
+        if (!vexio::async::spawn(throw_in_task(destroyed))) {
             ::_exit(1);
         }
         std::set_terminate([] { ::_exit(86); });
         try {
-            (void)loop.run();
+            (void)loop.run_until_idle();
         } catch (...) {
             ::_exit(2);
         }
@@ -136,15 +165,15 @@ void test_detached_exception() {
 void test_detached_errors(vexio::async::Loop &loop) {
     bool continued = false;
     auto error = std::make_error_code(std::errc::permission_denied);
-    check(vexio::async::spawn(loop, return_failure(error)).has_value(),
+    check(vexio::async::spawn(return_failure(error)).has_value(),
           "fallible task submission failed");
-    check(vexio::async::spawn(loop, await_ready_values(continued)).has_value(),
+    check(vexio::async::spawn(await_ready_values(continued)).has_value(),
           "second submission failed");
-    auto result = loop.run();
+    auto result = loop.run_until_idle();
     check(!result && result.error() == error && !loop.is_running() &&
               !continued,
           "detached task error did not reach run");
-    check(loop.run().has_value() && continued && loop.empty(),
+    check(loop.run_until_idle().has_value() && continued && loop.empty(),
           "failed task lost the rest of the ready queue");
 }
 
@@ -200,14 +229,14 @@ int main() {
     test_detached_exception();
     auto &loop = vexio::async::Loop::current();
     bool finished = false;
-    check(vexio::async::spawn(loop, await_ready_values(finished)).has_value(),
+    check(vexio::async::spawn(await_ready_values(finished)).has_value(),
           "spawn failed");
     check(loop.run_once().has_value(), "Loop::run_once failed");
     check(finished, "awaiting a successful Expected suspended the task");
     test_detached_errors(loop);
-    check(vexio::async::spawn(loop, check_child_exception()).has_value(),
+    check(vexio::async::spawn(check_child_exception()).has_value(),
           "spawn failed");
-    check(vexio::async::spawn(loop, test_short_circuit()).has_value(),
+    check(vexio::async::spawn(test_short_circuit()).has_value(),
           "spawn failed");
-    check(loop.run().has_value(), "Loop::run failed");
+    check(loop.run_until_idle().has_value(), "Loop::run_until_idle failed");
 }
