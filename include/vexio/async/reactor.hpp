@@ -1,14 +1,18 @@
 #pragma once
 
+#include "vexio/async/idle.hpp"
 #include "vexio/async/poller.hpp"
 #include "vexio/async/scheduler.hpp"
+#include "vexio/async/task_list.hpp"
 #include "vexio/util/expected.hpp"
 #include "vexio/util/logger.hpp"
 #include "vexio/util/noncopyable.hpp"
 #include "vexio/util/unique_fd.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <experimental/scope>
 #include <limits>
 #include <map>
 #include <optional>
@@ -21,7 +25,6 @@
 #include <vector>
 
 namespace vexio::async::detail {
-// WaitId 只标识一次等待。过期的 epoll 事件或取消通知不能唤醒后续等待。
 class Reactor : util::noncopyable {
     using Clock = std::chrono::steady_clock;
     using TimePoint = Clock::time_point;
@@ -29,7 +32,7 @@ class Reactor : util::noncopyable {
     using Milliseconds = std::chrono::milliseconds;
     using Timers = std::multimap<TimePoint, WaitId>;
 
-    // stop_callback 在发起停止请求的线程执行。只有所属线程能修改等待表。
+    // 跨线程取消只唤醒 Reactor，由所属线程修改等待表。
     struct WaitStopCallback {
         Reactor &reactor;
         WaitId id;
@@ -39,10 +42,10 @@ class Reactor : util::noncopyable {
                 reactor.wake_for_stop();
                 return;
             }
-            VEXIO_ASSERT(reactor.pending_cancellations_.size() <
-                             reactor.pending_cancellations_.capacity(),
+            VEXIO_ASSERT(reactor.local_cancellations_.size() <
+                             reactor.local_cancellations_.capacity(),
                          "missing capacity for cancellation");
-            reactor.pending_cancellations_.push_back(id);
+            reactor.local_cancellations_.push_back(id);
         }
     };
 
@@ -74,7 +77,6 @@ class Reactor : util::noncopyable {
         if (fd < 0) {
             return util::Unexpected{util::from_errno(errno)};
         }
-        // WaitId::null 留给常驻的唤醒事件，不使用 EPOLLONESHOT。
         if (auto result = poller_.add({.fd_ = fd, .flags_ = EPOLLIN});
             !result) {
             return result;
@@ -83,37 +85,44 @@ class Reactor : util::noncopyable {
         return {};
     }
 
-    void clear() {
-        for (auto &[id, wait] : waits_) {
-            if (auto *fd = std::get_if<FdRegistration>(&wait.registration)) {
-                (void)poller_.remove(*fd);
-            }
-        }
-        waits_.clear();
-        timers_.clear();
-        pending_cancellations_.clear();
+    bool has_pending() const noexcept {
+        return !waits_.empty();
     }
 
-    [[nodiscard]] util::Expected<> poll() {
-        cancel_pending_waits();
+    void wake() const noexcept {
+        signal_wakeup(wake_fd_);
+    }
 
-        auto events = poller_.wait(poll_timeout_ms());
+    [[nodiscard]] util::Expected<> poll(Idle::WorkerState &idle,
+                                        bool can_wait) {
+        TaskList ready;
+        for (WaitId id : local_cancellations_) {
+            complete_wait(id, ready);
+        }
+        local_cancellations_.clear();
+
+        auto events = poll_events(idle, can_wait && ready.empty());
         if (!events) [[unlikely]] {
+            if (remote_stop_pending_.load(std::memory_order_acquire)) {
+                drain_wakeup(ready);
+            }
+            scheduler_.wake_batch(ready);
             return util::Unexpected{events.error()};
         }
         for (const auto &event : *events) {
             const auto id = static_cast<WaitId>(event.data.u64);
             if (id == WaitId::null) {
-                drain_stop_requests();
+                drain_wakeup(ready);
             } else {
-                complete_wait(id);
+                complete_wait(id, ready);
             }
         }
 
         const auto now = Clock::now();
         while (!timers_.empty() && timers_.begin()->first <= now) {
-            complete_wait(timers_.begin()->second);
+            complete_wait(timers_.begin()->second, ready);
         }
+        scheduler_.wake_batch(ready);
 
         return {};
     }
@@ -126,48 +135,62 @@ class Reactor : util::noncopyable {
                 util::Unexpected{util::make_error_code(util::Error::Cancelled)};
             return false;
         }
-        const auto allocated = allocate_wait_id(next_wait_id_);
-        if (!allocated) [[unlikely]] {
-            result = util::Unexpected{allocated.error()};
+        const auto wait_id = allocate_wait_id(next_wait_id_);
+        if (!wait_id) [[unlikely]] {
+            result = util::Unexpected{wait_id.error()};
             return false;
         }
-        const auto id = *allocated;
+        const auto id = *wait_id;
 
-        // 每次等待最多触发一次回调，避免在 noexcept 回调中分配内存。
-        const auto capacity = pending_cancellations_.capacity();
-        if (task.token.stop_possible() && waits_.size() >= capacity) {
-            pending_cancellations_.reserve(
+        // 为每个等待预留一次取消，避免回调内分配。
+        const bool cancellable = task.token.stop_possible();
+        const auto capacity = local_cancellations_.capacity();
+        if (cancellable && waits_.size() >= capacity) {
+            local_cancellations_.reserve(
                 std::max(waits_.size() + 1, capacity + capacity / 2));
         }
 
         const auto it = waits_.try_emplace(id, task, result).first;
-        auto &wait = it->second;
+        std::experimental::scope_exit rollback{[&] { waits_.erase(it); }};
+        auto &record = it->second;
         if (auto *fd = std::get_if<FdRegistration>(&operation)) {
             fd->wait_id_ = id;
             if (result = poller_.add(*fd); !result) {
-                waits_.erase(it);
                 return false;
             }
-            wait.registration = *fd;
+            record.registration = *fd;
         } else {
             const auto now = Clock::now();
             const auto delay = std::clamp(std::get<Duration>(operation),
                                           Duration::zero(),
                                           TimePoint::max() - now);
-            wait.registration = timers_.emplace(now + delay, id);
+            record.registration = timers_.emplace(now + delay, id);
         }
 
-        if (task.token.stop_possible()) {
-            wait.on_stop.emplace(task.token, WaitStopCallback{*this, id});
+        if (cancellable) {
+            record.on_stop.emplace(task.token, WaitStopCallback{*this, id});
         }
+        rollback.release();
         return true;
     }
 
   private:
-    int poll_timeout_ms() const noexcept {
-        if (scheduler_.has_ready()) {
-            return 0;
+    util::Expected<Poller::Events> poll_events(Idle::WorkerState &idle,
+                                               bool can_wait) {
+        const int timeout =
+            can_wait && !scheduler_.has_ready() ? poll_timeout_ms() : 0;
+        if (timeout == 0) {
+            return poller_.wait(0);
         }
+
+        const bool work_pending =
+            idle.park(wake_fd_) && scheduler_.has_shared_work();
+        auto events = poller_.wait(work_pending ? 0 : timeout);
+        idle.unpark();
+        return events;
+    }
+
+    int poll_timeout_ms() const noexcept {
         if (timers_.empty()) {
             return -1;
         }
@@ -179,61 +202,57 @@ class Reactor : util::noncopyable {
             std::clamp(delay, Milliseconds::zero(), limit).count());
     }
 
-    void wake_for_stop() const noexcept {
-        // EAGAIN 表示计数器已满，已有唤醒信号待处理。
-        while (::eventfd_write(wake_fd_, 1) < 0 && errno == EINTR) {
+    void wake_for_stop() noexcept {
+        if (!remote_stop_pending_.exchange(true, std::memory_order_acq_rel)) {
+            wake();
         }
     }
 
-    void drain_stop_requests() {
+    void drain_wakeup(TaskList &ready) {
         eventfd_t count;
         while (::eventfd_read(wake_fd_, &count) < 0 && errno == EINTR) {
         }
-        // 跨线程请求可合并。先清空计数器，再检查 token，避免漏掉并发请求。
+        if (!remote_stop_pending_.exchange(false, std::memory_order_acquire)) {
+            return;
+        }
         for (auto it = waits_.begin(); it != waits_.end();) {
             auto current = it++;
-            if (current->second.on_stop &&
-                current->second.task.token.stop_requested()) {
-                complete_wait(current->first);
+            if (current->second.task.token.stop_requested()) {
+                complete_wait(current->first, ready);
             }
         }
     }
 
-    void cancel_pending_waits() {
-        for (WaitId id : pending_cancellations_) {
-            complete_wait(id);
-        }
-        pending_cancellations_.clear();
-    }
-
-    void complete_wait(WaitId id) {
-        auto wait = waits_.extract(id);
-        if (wait.empty()) {
+    void complete_wait(WaitId id, TaskList &ready) {
+        auto node = waits_.extract(id);
+        if (node.empty()) {
             return;
         }
 
-        auto &record = wait.mapped();
+        auto &record = node.mapped();
         if (auto *fd = std::get_if<FdRegistration>(&record.registration)) {
             (void)poller_.remove(*fd);
         } else {
             timers_.erase(std::get<Timers::iterator>(record.registration));
         }
 
-        // 就绪和取消可能来自同一次 epoll_wait，优先响应已收到的取消。
+        // 发布任务前等待并发的取消回调退出。
+        record.on_stop.reset();
         if (record.task.token.stop_requested()) {
             record.result =
                 util::Unexpected{util::make_error_code(util::Error::Cancelled)};
         } else {
             record.result = {};
         }
-        scheduler_.wake(record.task);
+        ready.push_back(record.task);
     }
 
     Scheduler &scheduler_;
     const std::thread::id owner_{std::this_thread::get_id()};
     Poller poller_;
     util::UniqueFd wake_fd_;
-    std::vector<WaitId> pending_cancellations_;
+    std::atomic<bool> remote_stop_pending_{false};
+    std::vector<WaitId> local_cancellations_;
     Timers timers_;
     std::unordered_map<WaitId, WaitRecord> waits_;
     WaitId next_wait_id_{1};

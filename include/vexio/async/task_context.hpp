@@ -6,11 +6,32 @@
 #include <exception>
 #include <memory>
 #include <stop_token>
+#include <type_traits>
 
 namespace vexio::async::detail {
+template <typename T>
+inline constexpr bool is_expected_result = false;
+
+template <typename T>
+inline constexpr bool is_expected_result<util::Expected<T>> = true;
+
+template <typename T>
+using TaskResult =
+    std::conditional_t<is_expected_result<T>, T, util::Expected<T>>;
+
+// complete 移动整个结果，when_any 还会单独移动成功值。
+template <typename T>
+concept NothrowValue =
+    std::is_same_v<T, void> ||
+    (std::is_object_v<T> && std::is_nothrow_move_constructible_v<T>);
+
+template <typename T>
+concept TaskValue = NothrowValue<T> && (!is_expected_result<T> ||
+                                        NothrowValue<typename T::value_type>);
+
 struct TaskPromiseBase;
 
-// 调度器摘下任务后交出帧的所有权。complete 须先取出结果，再销毁帧和通知等待方。
+// complete 接管并销毁协程帧。
 struct TaskCompletion {
     using CompleteFn = util::Expected<> (*)(TaskPromiseBase &, void *) noexcept;
 
@@ -19,7 +40,7 @@ struct TaskCompletion {
 };
 
 enum class TaskState : std::uint8_t {
-    Initial, // 第一次恢复前，即使已入队也允许跳过协程体。
+    Initial,
     Ready,
     Running,
     Waiting,
@@ -30,7 +51,7 @@ struct TaskPromiseBase {
     std::coroutine_handle<> handle;
     std::stop_token token;
     TaskCompletion completion{};
-    std::exception_ptr exception_;
+    std::exception_ptr exception;
     TaskState state{TaskState::Initial};
 
     bool started() const noexcept {
@@ -46,16 +67,32 @@ struct TaskPromiseBase {
     }
 
     void unhandled_exception() noexcept {
-        exception_ = std::current_exception();
+        exception = std::current_exception();
     }
 
   private:
-    friend class Scheduler;
-    friend class GlobalQueue;
+    friend class TaskList;
 
-    TaskPromiseBase *prev_active{nullptr};
-    TaskPromiseBase *next_active{nullptr};
-    TaskPromiseBase *next_global{nullptr};
+    TaskPromiseBase *next_ready_{nullptr};
+};
+
+struct CurrentStopToken {
+    bool await_ready() const noexcept {
+        return false;
+    }
+
+    template <typename P>
+    bool await_suspend(std::coroutine_handle<P> handle) noexcept {
+        token_ = handle.promise().token;
+        return false;
+    }
+
+    std::stop_token await_resume() const noexcept {
+        return token_;
+    }
+
+  private:
+    std::stop_token token_;
 };
 
 struct CoroutineFrameDeleter {

@@ -3,6 +3,7 @@
 #include "vexio/async/awaitable.hpp"
 #include "vexio/async/task.hpp"
 #include "vexio/util/expected.hpp"
+#include <atomic>
 #include <coroutine>
 #include <cstddef>
 #include <exception>
@@ -16,7 +17,8 @@
 namespace vexio::async {
 namespace detail {
 template <typename A>
-concept WhenAnyInput = Awaitable<A, TaskPromise<AwaitValue<A>>>;
+concept WhenAnyInput =
+    TaskValue<AwaitValue<A>> && Awaitable<A, TaskPromise<AwaitValue<A>>>;
 
 template <typename T>
 Task<T> as_task(Task<T> task) {
@@ -48,10 +50,12 @@ class WhenAnyAwaiter {
     using Result = WhenAnyResult<Ts...>;
 
     struct ScopeStopCallback {
-        std::stop_source source;
+        WhenAnyAwaiter &scope;
 
-        void operator()() noexcept {
-            source.request_stop();
+        void operator()() const noexcept {
+            if (scope.try_claim()) {
+                scope.stop_source_.request_stop();
+            }
         }
     };
 
@@ -70,12 +74,10 @@ class WhenAnyAwaiter {
             return false;
         }
         if (parent_->token.stop_possible()) {
-            upstream_stop_.emplace(parent_->token,
-                                   ScopeStopCallback{stop_source_});
+            upstream_stop_.emplace(parent_->token, ScopeStopCallback{*this});
         }
 
-        submit_children(std::index_sequence_for<Ts...>{});
-        return remaining_ != 0;
+        return defer_children(std::index_sequence_for<Ts...>{});
     }
 
     Result await_resume() {
@@ -90,25 +92,34 @@ class WhenAnyAwaiter {
     }
 
   private:
+    bool try_claim() noexcept {
+        return !claimed_.test_and_set(std::memory_order_relaxed);
+    }
+
     template <std::size_t... Is>
-    void submit_children(std::index_sequence<Is...>) noexcept {
-        auto &loop = Loop::current();
-        // 首次失败时停止提交，已提交的分支仍需逐个完成清理。
-        if (!(submit_child<Is>(loop) && ...)) {
-            stop_source_.request_stop();
+    bool defer_children(std::index_sequence<Is...>) noexcept {
+        auto &scheduler = Loop::current().scheduler_;
+        if ((defer_branch<Is>(scheduler) && ...)) {
+            return true;
         }
+        stop_source_.request_stop();
+        return remaining_.load(std::memory_order_relaxed) != 0;
     }
 
     template <std::size_t I>
-    bool submit_child(Loop &loop) noexcept {
+    bool defer_branch(Scheduler &scheduler) noexcept {
         auto &task = std::get<I>(tasks_);
-        const auto submitted = std::move(task).submit(
-            loop, stop_source_.get_token(), {complete<I>, this});
+        const auto submitted = scheduler.defer_child(std::move(task.frame_),
+                                                     stop_source_.get_token(),
+                                                     {complete<I>, this});
         if (!submitted) [[unlikely]] {
-            result_.emplace(util::Unexpected{submitted.error()});
+            // 尚未发布，只有前 I 个分支会完成。
+            remaining_.store(I, std::memory_order_relaxed);
+            if (try_claim()) {
+                result_.emplace(util::Unexpected{submitted.error()});
+            }
             return false;
         }
-        ++remaining_;
         return true;
     }
 
@@ -116,31 +127,31 @@ class WhenAnyAwaiter {
     static util::Expected<> complete(TaskPromiseBase &base,
                                      void *context) noexcept {
         auto &scope = *static_cast<WhenAnyAwaiter *>(context);
-        const bool won = base.started() && !scope.stop_source_.stop_requested();
+        const bool won = base.started() && scope.try_claim();
         if (won) {
-            using Branch = std::tuple_element_t<I, Tasks>;
-            auto &promise = static_cast<typename Branch::promise_type &>(base);
-            scope.template save_result<I>(promise);
+            scope.template save_result<I>(base);
         }
 
-        // 胜者先释放帧中的资源，再取消其他分支。最后一个分支销毁后才能唤醒父任务。
+        // 先释放赢家持有的资源，再取消其他分支。
         base.handle.destroy();
         if (won) {
             scope.stop_source_.request_stop();
         }
-        if (--scope.remaining_ == 0) {
+        // 递减后只有最后一个分支能继续访问 scope。
+        if (scope.remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             Loop::current().scheduler_.wake(*scope.parent_);
         }
         return {};
     }
 
-    template <std::size_t I, typename T>
-    void save_result(TaskPromise<T> &promise) noexcept {
-        if (promise.exception_) [[unlikely]] {
-            exception_ = std::move(promise.exception_);
+    template <std::size_t I>
+    void save_result(TaskPromiseBase &base) noexcept {
+        if (base.exception) [[unlikely]] {
+            exception_ = std::move(base.exception);
             return;
         }
-        auto &result = promise.result();
+        using T = std::tuple_element_t<I, std::tuple<Ts...>>;
+        auto &result = static_cast<TaskPromise<T> &>(base).result();
         if (!result) {
             result_.emplace(util::Unexpected{result.error()});
         } else if constexpr (std::is_void_v<WhenAnyValue<T>>) {
@@ -153,14 +164,16 @@ class WhenAnyAwaiter {
 
     Tasks tasks_;
     std::stop_source stop_source_;
-    std::optional<std::stop_callback<ScopeStopCallback>> upstream_stop_;
     TaskPromiseBase *parent_{nullptr};
-    std::size_t remaining_{0};
+    std::atomic_flag claimed_{};
+    std::atomic<std::size_t> remaining_{sizeof...(Ts)};
     std::optional<Result> result_;
     std::exception_ptr exception_;
+    // 最后声明，确保优先注销回调。
+    std::optional<std::stop_callback<ScopeStopCallback>> upstream_stop_;
 };
 
-// 等待前只移动分支。提交后回调持有 Awaiter 的地址，等待状态必须留在原处。
+// 分支可移动，回调引用的 Awaiter 地址必须固定。
 template <typename... Ts>
 struct [[nodiscard]] WhenAnyAwaitable {
     std::tuple<Task<Ts>...> tasks;

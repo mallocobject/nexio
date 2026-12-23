@@ -8,32 +8,11 @@
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
-#include <stop_token>
 #include <sys/types.h>
 #include <unistd.h>
 
 namespace vexio::async {
-namespace detail {
-struct CurrentStopToken {
-    bool await_ready() const noexcept {
-        return false;
-    }
-
-    template <typename P>
-    bool await_suspend(std::coroutine_handle<P> handle) noexcept {
-        token_ = handle.promise().token;
-        return false;
-    }
-
-    std::stop_token await_resume() const noexcept {
-        return token_;
-    }
-
-  private:
-    std::stop_token token_;
-};
-} // namespace detail
-
+// 同一 fd 同时只允许一个非阻塞未决等待，等待结束前不得关闭。
 template <std::uint32_t EventType>
 struct FdAwaiter {
     static_assert(EventType == FdRegistration::ReadEvent ||
@@ -65,7 +44,7 @@ struct FdAwaiter {
 
 inline Task<util::Expected<size_t>> read(int fd, void *buf, size_t nbytes) {
     const auto token = co_await detail::CurrentStopToken{};
-    for (;;) {
+    while (true) {
         co_awaits FdAwaiter<FdRegistration::ReadEvent>{fd};
         if (token.stop_requested()) {
             co_return util::Unexpected{

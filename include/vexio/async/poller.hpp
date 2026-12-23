@@ -37,6 +37,8 @@ struct FdRegistration {
 namespace detail {
 class Poller : util::noncopyable {
   public:
+    using Events = std::span<const epoll_event>;
+
     [[nodiscard]] util::Expected<> prepare() {
         if (epfd_ >= 0) {
             return {};
@@ -62,7 +64,7 @@ class Poller : util::noncopyable {
     }
 
     // 视图借用事件缓冲区，在下次轮询或注册导致扩容前有效。
-    auto wait(int timeout_ms) -> util::Expected<std::span<const epoll_event>> {
+    [[nodiscard]] util::Expected<Events> wait(int timeout_ms) {
         const int count = ::epoll_wait(epfd_,
                                        events_.data(),
                                        static_cast<int>(events_.size()),
@@ -73,8 +75,7 @@ class Poller : util::noncopyable {
             }
             return util::Unexpected{util::from_errno(errno)};
         }
-        return std::span<const epoll_event>{events_.data(),
-                                            static_cast<std::size_t>(count)};
+        return Events{events_.data(), static_cast<std::size_t>(count)};
     }
 
   private:
