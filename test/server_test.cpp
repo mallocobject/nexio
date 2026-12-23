@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <iterator>
 #include <mutex>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <set>
 #include <stdexcept>
@@ -34,6 +35,8 @@ thread_local int accept_error = 0;
 thread_local int accepted_count = 0;
 std::atomic<bool> fail_epoll{false};
 thread_local int polls_before_failure = -1;
+thread_local bool repeat_poll_failure = false;
+thread_local int last_poll_timeout = 0;
 
 void check(bool condition, const char *message) {
     if (!condition) {
@@ -79,14 +82,31 @@ struct Listener {
     void start(Task<Expected<>> listener) {
         done = std::stop_source{};
         auto &loop = Loop::current();
-        require(
-            vexio::async::spawn(loop, std::move(listener), done.get_token()));
+        require(vexio::async::spawn(std::move(listener), done.get_token()));
         require(loop.run_once());
     }
 
     void stop() {
         check(done.request_stop(), "listener was already stopped");
-        require(Loop::current().run());
+        require(Loop::current().run_until_idle());
+    }
+
+    void wait_for_pending(unsigned count) const {
+        // connect() can return before the listener receives the final ACK.
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        for (;;) {
+            tcp_info info{};
+            socklen_t len = sizeof(info);
+            check(::getsockopt(fd.get(), IPPROTO_TCP, TCP_INFO, &info, &len) ==
+                      0,
+                  "cannot inspect the accept queue");
+            if (info.tcpi_unacked >= count) {
+                return;
+            }
+            check(std::chrono::steady_clock::now() < deadline,
+                  "timed out waiting for queued connections");
+            std::this_thread::sleep_for(1ms);
+        }
     }
 
     Listener() {
@@ -156,7 +176,7 @@ void test_prepare_retry() {
     std::jthread worker([] {
         auto &loop = Loop::current();
         bool started = false;
-        require(vexio::async::spawn(loop, mark_started(started)));
+        require(vexio::async::spawn(mark_started(started)));
         fail_epoll = true;
         const auto first = loop.run_once();
         check(!first && first.error() == vexio::util::from_errno(EMFILE) &&
@@ -172,23 +192,24 @@ Task<> check_reentry(Loop &loop) {
         vexio::util::make_error_code(vexio::util::Error::InvalidOperation);
     const auto once = loop.run_once();
     const auto run = loop.run();
+    const auto idle = loop.run_until_idle();
     check(!once && once.error() == error && !run && run.error() == error &&
-              loop.is_running(),
+              !idle && idle.error() == error && loop.is_running(),
           "nested drive changed the running loop");
     co_return;
 }
 
 void test_loop_reentry() {
     auto &loop = Loop::current();
-    require(vexio::async::spawn(loop, check_reentry(loop)));
-    require(loop.run());
+    require(vexio::async::spawn(check_reentry(loop)));
+    require(loop.run_until_idle());
     check(loop.empty() && !loop.is_running(), "loop did not finish normally");
 }
 
 void test_busy_loop() {
     auto &loop = Loop::current();
     bool started = false;
-    require(vexio::async::spawn(loop, mark_started(started)));
+    require(vexio::async::spawn(mark_started(started)));
     TestServer server;
     auto result = server.listen(0).start();
     check(!result &&
@@ -196,14 +217,19 @@ void test_busy_loop() {
                                     vexio::util::Error::InvalidOperation),
           "server took over a loop with pending tasks");
     check(!started, "server ran an unrelated task");
-    require(loop.run());
+    require(loop.run_until_idle());
     check(started, "server discarded an unrelated task");
 }
 
 void test_poll_failure() {
     auto &loop = Loop::current();
+    polls_before_failure = 0;
+    auto idle = loop.run();
+    check(!idle && idle.error() == std::errc::io_error &&
+              last_poll_timeout == -1 && !loop.is_running(),
+          "empty resident loop did not block in epoll_wait");
     bool started = false;
-    require(vexio::async::spawn(loop, mark_started(started)));
+    require(vexio::async::spawn(mark_started(started)));
     polls_before_failure = 0;
     auto once = loop.run_once();
     check(!once && once.error() == std::errc::io_error && !loop.is_running(),
@@ -212,20 +238,30 @@ void test_poll_failure() {
     auto run = loop.run();
     check(!run && run.error() == std::errc::io_error && !started,
           "run consumed a ready task after poll failure");
-    require(loop.run());
+    require(loop.run_until_idle());
     check(started && loop.empty(), "could not retry a failed poll");
 }
 
 void test_server_poll_failure() {
     auto &loop = Loop::current();
-    TestServer server;
-    // The wrapper and the listener register the accept wait in one round.
-    polls_before_failure = 1;
-    auto result = server.listen(0).start();
-    check(!result && result.error() == std::errc::io_error,
-          "Server::start lost the poll error");
-    check(loop.empty() && !loop.is_running(), "server left a live listener");
-    require(loop.run());
+    // Fail before the first dispatch and after registration, including peers
+    // that may already be blocked in epoll_wait on another thread.
+    for (int count : {1, 3}) {
+        for (int round : {0, 1}) {
+            TestServer server;
+            // Fail again during cleanup while the entry is still pending.
+            repeat_poll_failure = true;
+            polls_before_failure = round;
+            auto result = server.listen(0).loop(count).start();
+            repeat_poll_failure = false;
+            polls_before_failure = -1;
+            check(!result && result.error() == std::errc::io_error,
+                  "Server::start lost the poll error");
+            check(loop.empty() && !loop.is_running(),
+                  "server left a live listener");
+            require(loop.run_until_idle());
+        }
+    }
 }
 
 void test_wait_id_exhaustion() {
@@ -242,18 +278,26 @@ void test_wait_id_exhaustion() {
           "wait ID exhaustion was not reported");
 }
 
-// Run a real accept task on each listener. Each test client releases its
-// listener only after all replies arrive, regardless of reuseport routing.
+struct PollTrace {
+    std::mutex mutex;
+    std::set<std::thread::id> threads;
+
+    int count() {
+        std::lock_guard lock(mutex);
+        return static_cast<int>(threads.size());
+    }
+};
+
+PollTrace *poll_trace = nullptr;
+
 struct MultiServer : Server {
-    static constexpr int clients_per_loop = 32;
+    static constexpr int batch_size = 32;
     explicit MultiServer(int loops) : count(loops) {
     }
     const int count;
-    std::mutex mutex;
-    std::set<std::thread::id> threads;
-    std::set<int> listeners;
-    std::set<uint16_t> ports;
-    std::atomic<int> replies{0};
+    const std::thread::id main_thread = std::this_thread::get_id();
+    int listeners = 0;
+    int replies = 0;
 
     Task<Expected<>> handle_client(Stream &stream) {
         struct stat read_info {
@@ -275,40 +319,45 @@ struct MultiServer : Server {
         co_return co_await stream.write(stream.read_buf.peek_string());
     }
 
-    Task<Expected<>> exchange(int fd, int first_token) {
-        std::array<UniqueFd, clients_per_loop> clients;
-        for (int i = 0; i < clients_per_loop; ++i) {
-            clients[i] = connect_to(fd);
-            const auto token = static_cast<unsigned char>(first_token + i);
-            check(require(
-                      co_await vexio::async::write(clients[i], &token, 1)) == 1,
-                  "short token write");
-        }
-        for (int i = 0; i < clients_per_loop; ++i) {
-            unsigned char byte{};
-            auto n = co_await vexio::async::read(clients[i], &byte, 1);
-            check(require(n) == 1 && byte == first_token + i, "bad reply");
-            ++replies;
-        }
-        while (replies < count * clients_per_loop) {
+    Task<Expected<>> exchange(int fd) {
+        while (poll_trace->count() < count) {
             co_awaits vexio::async::sleep_for(1ms);
+        }
+        for (int batch = 0; batch < count; ++batch) {
+            std::array<UniqueFd, batch_size> clients;
+            for (int i = 0; i < batch_size; ++i) {
+                clients[i] = connect_to(fd);
+                const auto token =
+                    static_cast<unsigned char>(batch * batch_size + i);
+                check(require(co_await vexio::async::write(
+                          clients[i], &token, 1)) == 1,
+                      "short token write");
+            }
+            for (int i = 0; i < batch_size; ++i) {
+                unsigned char byte{};
+                auto n = co_await vexio::async::read(clients[i], &byte, 1);
+                check(require(n) == 1 && byte == batch * batch_size + i,
+                      "bad reply");
+                ++replies;
+            }
         }
         co_return Expected<>{};
     }
 
-    Task<Expected<>> server_loop(int fd) {
-        int first_token;
-        {
-            std::lock_guard lock(mutex);
-            first_token = static_cast<int>(threads.size()) * clients_per_loop;
-            threads.insert(std::this_thread::get_id());
-            listeners.insert(fd);
-            ports.insert(require(Socket::get_socket_name(fd)).port());
-        }
+    Task<Expected<>> listen_and_exchange(int fd) {
         auto result = co_await vexio::async::when_any(
-            this->Server::server_loop(fd), exchange(fd, first_token));
+            this->Server::server_loop(fd), exchange(fd));
         check(require(result).index() == 1, "accept exited before client");
         co_return Expected<>{};
+    }
+
+    Task<Expected<>> server_loop(int fd) {
+        check(std::this_thread::get_id() == main_thread,
+              "listener submitted outside the main thread");
+        check(++listeners == 1 &&
+                  require(Socket::get_socket_name(fd)).port() != 0,
+              "expected one bound listener");
+        return listen_and_exchange(fd);
     }
 };
 
@@ -316,19 +365,21 @@ void test_multi_loop() {
     for (int count : {2, 4, 8}) {
         const auto before = fd_count();
         MultiServer server(count);
-        require(server.listen("127.0.0.1", 0).loop(count).start());
-        check(std::ssize(server.threads) == count &&
-                  std::ssize(server.listeners) == count &&
-                  server.ports.size() == 1 && *server.ports.begin() != 0,
-              "expected distinct loops and listeners on one ephemeral port");
-        check(server.replies == count * MultiServer::clients_per_loop,
+        PollTrace trace;
+        poll_trace = &trace;
+        auto result = server.listen("127.0.0.1", 0).loop(count).start();
+        poll_trace = nullptr;
+        require(result);
+        check(trace.count() == count && server.listeners == 1,
+              "expected one listener and all worker loops");
+        check(server.replies == count * MultiServer::batch_size,
               "missing client replies");
         check(Loop::current().empty() && fd_count() == before,
               "multi-loop server leaked tasks or descriptors");
     }
 }
 
-void test_batch() {
+void test_accept_drain() {
     Listener listener;
     TestServer server;
     int accepted = 0;
@@ -339,14 +390,33 @@ void test_batch() {
     for (int i = 0; i < 70; ++i) {
         clients.push_back(connect_to(listener.fd.get()));
     }
+    listener.wait_for_pending(70);
     require(loop.run_once());
-    check(accepted == 64, "accept batch did not yield after 64 attempts");
-    while (accepted < 70) {
-        require(loop.run_once());
-    }
-    check(accepted == 70, "remaining connections did not wake the listener");
+    check(accepted == 70,
+          "listener did not drain the accept queue in one poll");
+    auto next = connect_to(listener.fd.get());
+    listener.wait_for_pending(1);
+    require(loop.run_once());
+    check(accepted == 71, "listener did not rearm after draining the queue");
     listener.stop();
-    check(server.handled == 70, "missing handlers after cancelling listener");
+    check(server.handled == 71, "missing handlers after cancelling listener");
+}
+
+void test_cancel_during_accept() {
+    Listener listener;
+    TestServer server;
+    int accepted = 0;
+    server.on_accept([&](int, const Address &) {
+        ++accepted;
+        listener.done.request_stop();
+    });
+    listener.start(server.server_loop(listener.fd.get()));
+    auto first = connect_to(listener.fd.get());
+    auto second = connect_to(listener.fd.get());
+    listener.wait_for_pending(2);
+    require(Loop::current().run_until_idle());
+    check(accepted == 1, "listener kept accepting after cancellation");
+    UniqueFd pending{require(Socket::accept(listener.fd.get()))};
 }
 
 void test_slots() {
@@ -454,7 +524,15 @@ extern "C" int __wrap_epoll_create1(int flags) {
 extern "C" int __real_epoll_wait(int, epoll_event *, int, int);
 extern "C" int
 __wrap_epoll_wait(int fd, epoll_event *events, int count, int timeout) {
+    last_poll_timeout = timeout;
+    if (poll_trace && timeout != 0) {
+        std::lock_guard lock(poll_trace->mutex);
+        poll_trace->threads.insert(std::this_thread::get_id());
+    }
     if (polls_before_failure >= 0 && polls_before_failure-- == 0) {
+        if (repeat_poll_failure) {
+            polls_before_failure = 0;
+        }
         errno = EIO;
         return -1;
     }
@@ -491,7 +569,8 @@ int main() {
         {"server poll failure and cleanup", test_server_poll_failure},
         {"wait ID exhaustion", test_wait_id_exhaustion},
         {"multi-loop TCP and ephemeral port", test_multi_loop},
-        {"accept fairness", test_batch},
+        {"drain accept queue", test_accept_drain},
+        {"cancel during accept", test_cancel_during_accept},
         {"connection limit and exceptions", test_slots},
         {"EMFILE recovery", test_emfile},
         {"write fd duplication failure", test_dup_failure},
