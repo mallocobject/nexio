@@ -18,7 +18,8 @@ constexpr char ascii_lower(char c) noexcept {
 class Request {
   public:
     Request() = default;
-    Request(Request &&) = default;
+    Request(Request &&) noexcept = default;
+    Request &operator=(Request &&) noexcept = default;
     ~Request() = default;
 
     /// 解析器将请求头名称转为小写，查询时使用小写名称。

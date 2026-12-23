@@ -16,8 +16,7 @@ using namespace vexio;
 
 int main() {
     util::set_log_threshold(util::LogLevel::INFO);
-    http::Server server;
-    auto exp = server
+    auto exp = http::Server::server()
                    .get("/",
                         [](const http::Request &req)
                             -> async::Task<util::Expected<http::Response>> {

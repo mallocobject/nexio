@@ -88,7 +88,8 @@ guess_mime_type(const std::filesystem::path &filepath) noexcept {
 class Response {
   public:
     Response() = default;
-    Response(Response &&) = default;
+    Response(Response &&) noexcept = default;
+    Response &operator=(Response &&) noexcept = default;
     ~Response() = default;
 
     template <typename Self>
@@ -178,7 +179,7 @@ class Response {
         filepath.clear();
 
         status_code = 404;
-        status_msg_.clear();
+        status_msg_ = detail::code2msg(404);
         // version_ = "HTTP/1.1";
         header_params_.clear();
     }
@@ -189,7 +190,7 @@ class Response {
 
   private:
     int status_code{404};
-    std::string status_msg_{detail::code2msg(404)};
+    std::string_view status_msg_{detail::code2msg(404)};
     static constexpr std::string_view version_{"HTTP/1.1"};
     util::FieldMap header_params_;
 };

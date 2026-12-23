@@ -21,6 +21,7 @@ class Router {
     Router() = default;
     ~Router() = default;
     Router(Router &&) noexcept = default;
+    Router &operator=(Router &&) noexcept = default;
 
     template <typename Handler>
         requires std::is_invocable_r_v<async::Task<util::Expected<Response>>,

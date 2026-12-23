@@ -40,7 +40,8 @@ class Parser {
     };
 
     Parser() = default;
-    Parser(Parser &&) = default;
+    Parser(Parser &&) noexcept = default;
+    Parser &operator=(Parser &&) noexcept = default;
     ~Parser() = default;
 
     size_t body_remaining() const noexcept {

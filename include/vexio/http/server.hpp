@@ -46,6 +46,23 @@ class Server : public net::Server {
         return add_route("POST", pattern, std::forward<Handler>(handler));
     }
 
+  private:
+    Server() = default;
+
+    template <typename Handler>
+    Server &add_route(const std::string &method,
+                      std::string_view pattern,
+                      Handler &&handler) {
+        if (!has_config_error() &&
+            !router_.add(method, pattern, std::forward<Handler>(handler))) {
+            record_config_error(
+                util::make_error_code(util::Error::InvalidRoute));
+            util::LOG_ERROR(
+                "Failed to register HTTP route {} {}", method, pattern);
+        }
+        return *this;
+    }
+
     async::Task<util::Expected<>> handle_client(net::Stream &stream) {
         detail::Parser parser;
 
@@ -131,21 +148,6 @@ class Server : public net::Server {
         }
 
         co_return {};
-    }
-
-  private:
-    template <typename Handler>
-    Server &add_route(const std::string &method,
-                      std::string_view pattern,
-                      Handler &&handler) {
-        if (!has_config_error() &&
-            !router_.add(method, pattern, std::forward<Handler>(handler))) {
-            record_config_error(
-                util::make_error_code(util::Error::InvalidRoute));
-            util::LOG_ERROR(
-                "Failed to register HTTP route {} {}", method, pattern);
-        }
-        return *this;
     }
 
     detail::Router router_;

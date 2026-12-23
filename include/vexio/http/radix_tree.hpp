@@ -21,7 +21,8 @@ class RadixTree {
     RadixTree() : root_(std::make_unique<Node>()) {
     }
 
-    RadixTree(RadixTree &&) = default;
+    RadixTree(RadixTree &&) noexcept = default;
+    RadixTree &operator=(RadixTree &&) noexcept = default;
     ~RadixTree() = default;
 
     /// 跳过空路径段，不分配临时容器。
