@@ -1,5 +1,5 @@
-#include "vexio/net/stream.hpp"
-#include "vexio/util/unique_fd.hpp"
+#include "nexio/net/stream.hpp"
+#include "nexio/util/unique_fd.hpp"
 #include <cstddef>
 #include <cstdio>
 #include <fcntl.h>
@@ -11,9 +11,9 @@
 namespace {
 std::size_t poll_count = 0;
 
-using vexio::net::Stream;
+using nexio::net::Stream;
 
-vexio::async::Task<>
+nexio::async::Task<>
 write_messages(Stream &stream, std::size_t count, std::size_t &completed) {
     for (; completed < count; ++completed) {
         const auto result = co_await stream.write("x");
@@ -46,15 +46,15 @@ int main() {
         std::perror("pipe2");
         return 1;
     }
-    auto stream = Stream::create(vexio::util::UniqueFd{fds[0]},
-                                 vexio::util::UniqueFd{fds[1]});
+    auto stream = Stream::create(nexio::util::UniqueFd{fds[0]},
+                                 nexio::util::UniqueFd{fds[1]});
 
     constexpr std::size_t count = 10000;
     std::size_t completed = 0;
-    auto &loop = vexio::async::Loop::current();
+    auto &loop = nexio::async::Loop::current();
     try {
         if (auto submitted =
-                vexio::async::spawn(write_messages(stream, count, completed));
+                nexio::async::spawn(write_messages(stream, count, completed));
             !submitted) {
             std::fprintf(
                 stderr, "spawn: %s\n", submitted.error().message().c_str());

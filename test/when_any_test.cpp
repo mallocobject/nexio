@@ -1,8 +1,8 @@
-#include "vexio/async/awaitable.hpp"
-#include "vexio/async/io.hpp"
-#include "vexio/async/sleep.hpp"
-#include "vexio/util/expected.hpp"
-#include "vexio/vexio.hpp"
+#include "nexio/async/awaitable.hpp"
+#include "nexio/async/io.hpp"
+#include "nexio/async/sleep.hpp"
+#include "nexio/nexio.hpp"
+#include "nexio/util/expected.hpp"
 #include <chrono>
 #include <concepts>
 #include <coroutine>
@@ -18,7 +18,7 @@
 using namespace std::chrono_literals;
 
 namespace {
-namespace async = vexio::async;
+namespace async = nexio::async;
 
 struct MissingSuspend {
     bool await_ready();
@@ -54,7 +54,7 @@ static_assert(async::Awaitable<async::Task<int>>);
 static_assert(!async::Awaitable<async::Task<int> &>);
 static_assert(async::Awaitable<decltype(async::sleep_for(1ms))>);
 static_assert(std::same_as<async::AwaitValue<decltype(async::sleep_for(1ms))>,
-                           vexio::util::Expected<>>);
+                           nexio::util::Expected<>>);
 
 void check(bool condition, const char *message) {
     if (!condition) {
@@ -80,22 +80,22 @@ struct FrameGuard {
     bool *destroyed_;
 };
 
-vexio::async::Task<std::unique_ptr<int>>
+nexio::async::Task<std::unique_ptr<int>>
 immediate(int value, bool &started, FrameGuard) {
     started = true;
     co_return std::make_unique<int>(value);
 }
 
-vexio::async::Task<vexio::util::Expected<>>
+nexio::async::Task<nexio::util::Expected<>>
 delay(std::chrono::milliseconds duration, FrameGuard) {
-    co_return co_await vexio::async::sleep_for(duration);
+    co_return co_await nexio::async::sleep_for(duration);
 }
 
-vexio::async::Task<vexio::util::Expected<std::size_t>>
+nexio::async::Task<nexio::util::Expected<std::size_t>>
 read_loser(int fd, char &byte, bool &cancelled, FrameGuard) {
-    auto result = co_await vexio::async::read(fd, &byte, 1);
-    cancelled = !result && result.error() == vexio::util::make_error_code(
-                                                 vexio::util::Error::Cancelled);
+    auto result = co_await nexio::async::read(fd, &byte, 1);
+    cancelled = !result && result.error() == nexio::util::make_error_code(
+                                                 nexio::util::Error::Cancelled);
     if (cancelled) {
         throw std::runtime_error("loser exception");
     }
@@ -123,7 +123,7 @@ async::Task<> pending_scope(int fd, bool &destroyed) {
         delay(1h, FrameGuard{timer}));
     check(cancelled && !result &&
               result.error() ==
-                  vexio::util::make_error_code(vexio::util::Error::Cancelled),
+                  nexio::util::make_error_code(nexio::util::Error::Cancelled),
           "cancelled scope did not resume normally");
 }
 
@@ -147,12 +147,12 @@ void test_cancel_pending(async::Loop &loop, int fd) {
           "cancellation lost a frame or released a parent before its children");
 }
 
-vexio::async::Task<> test_immediate_winner() {
+nexio::async::Task<> test_immediate_winner() {
     bool first_started = false;
     bool second_started = false;
     bool first_destroyed = false;
     bool second_destroyed = false;
-    auto race = vexio::async::when_any(
+    auto race = nexio::async::when_any(
         immediate(7, first_started, FrameGuard{first_destroyed}),
         immediate(9, second_started, FrameGuard{second_destroyed}));
     check(!first_started && !second_started, "when_any did not start lazily");
@@ -164,12 +164,12 @@ vexio::async::Task<> test_immediate_winner() {
           "when_any returned before the child frames were destroyed");
 }
 
-vexio::async::Task<> test_timer_wins(int read_fd, int write_fd) {
+nexio::async::Task<> test_timer_wins(int read_fd, int write_fd) {
     char byte{};
     bool cancelled = false;
     bool read_destroyed = false;
     bool timer_destroyed = false;
-    auto result = co_await vexio::async::when_any(
+    auto result = co_await nexio::async::when_any(
         read_loser(read_fd, byte, cancelled, FrameGuard{read_destroyed}),
         delay(1ms, FrameGuard{timer_destroyed}));
     check(result && result->index() == 1, "timer did not win the race");
@@ -178,7 +178,7 @@ vexio::async::Task<> test_timer_wins(int read_fd, int write_fd) {
         "when_any returned before the loser observed cancellation and exited");
 
     check(::write(write_fd, "v", 1) == 1, "socket write failed");
-    auto read = co_await vexio::async::read(read_fd, &byte, 1);
+    auto read = co_await nexio::async::read(read_fd, &byte, 1);
     check(read && *read == 1 && byte == 'v',
           "caller could not reuse the fd after when_any returned");
 }
@@ -188,7 +188,7 @@ async::Task<> test_mixed_awaitables(int read_fd, int write_fd) {
     auto race =
         async::when_any(async::read(read_fd, &byte, 1), async::sleep_for(1ms));
     using Result =
-        vexio::util::Expected<std::variant<std::size_t, std::monostate>>;
+        nexio::util::Expected<std::variant<std::size_t, std::monostate>>;
     static_assert(std::same_as<async::AwaitValue<decltype(race)>, Result>);
     auto timeout = co_await std::move(race);
     check(timeout && timeout->index() == 1, "direct timer did not win");
@@ -237,30 +237,30 @@ async::Task<> test_outer_timeout() {
           "outer timeout returned before nested branches were destroyed");
 }
 
-vexio::async::Task<vexio::util::Expected<int>> return_error() {
-    co_return vexio::util::Unexpected{
-        vexio::util::make_error_code(vexio::util::Error::Timeout)};
+nexio::async::Task<nexio::util::Expected<int>> return_error() {
+    co_return nexio::util::Unexpected{
+        nexio::util::make_error_code(nexio::util::Error::Timeout)};
 }
 
-vexio::async::Task<int> throw_error() {
+nexio::async::Task<int> throw_error() {
     throw std::runtime_error("winner exception");
     co_return 0;
 }
 
-vexio::async::Task<> test_winner_failure() {
+nexio::async::Task<> test_winner_failure() {
     bool destroyed = false;
-    auto result = co_await vexio::async::when_any(
+    auto result = co_await nexio::async::when_any(
         return_error(), delay(1h, FrameGuard{destroyed}));
     check(!result &&
               result.error() ==
-                  vexio::util::make_error_code(vexio::util::Error::Timeout) &&
+                  nexio::util::make_error_code(nexio::util::Error::Timeout) &&
               destroyed,
           "winning error was not returned after cleanup");
 
     destroyed = false;
     try {
         // Start the timer first so the winner must cancel a suspended branch.
-        (void)co_await vexio::async::when_any(delay(1h, FrameGuard{destroyed}),
+        (void)co_await nexio::async::when_any(delay(1h, FrameGuard{destroyed}),
                                               throw_error());
     } catch (const std::runtime_error &e) {
         check(destroyed && std::string_view(e.what()) == "winner exception",
@@ -270,46 +270,46 @@ vexio::async::Task<> test_winner_failure() {
     throw std::runtime_error("winning exception was not rethrown");
 }
 
-vexio::async::Task<> test_partial_submission() {
+nexio::async::Task<> test_partial_submission() {
     bool started = false;
     bool destroyed = false;
-    const auto result = co_await vexio::async::when_any(
+    const auto result = co_await nexio::async::when_any(
         immediate(7, started, FrameGuard{destroyed}),
-        vexio::async::Task<vexio::util::Expected<>>{});
-    check(!result && result.error() == vexio::util::make_error_code(
-                                           vexio::util::Error::EmptyTask),
+        nexio::async::Task<nexio::util::Expected<>>{});
+    check(!result && result.error() == nexio::util::make_error_code(
+                                           nexio::util::Error::EmptyTask),
           "when_any did not report an empty branch");
     check(!started && destroyed,
           "partial submission left an outstanding branch");
 
-    const auto empty = co_await vexio::async::when_any(
-        vexio::async::Task<vexio::util::Expected<>>{});
-    check(!empty && empty.error() == vexio::util::make_error_code(
-                                         vexio::util::Error::EmptyTask),
+    const auto empty = co_await nexio::async::when_any(
+        nexio::async::Task<nexio::util::Expected<>>{});
+    check(!empty && empty.error() == nexio::util::make_error_code(
+                                         nexio::util::Error::EmptyTask),
           "when_any did not report a failure before submitting any branch");
 }
 
-vexio::async::Task<> test_await_empty_task() {
+nexio::async::Task<> test_await_empty_task() {
     const auto result =
-        co_await vexio::async::Task<vexio::util::Expected<int>>{};
-    check(!result && result.error() == vexio::util::make_error_code(
-                                           vexio::util::Error::EmptyTask),
+        co_await nexio::async::Task<nexio::util::Expected<int>>{};
+    check(!result && result.error() == nexio::util::make_error_code(
+                                           nexio::util::Error::EmptyTask),
           "awaiting an empty fallible task did not return its error");
 
-    const auto empty = co_await vexio::async::Task<>{};
-    check(!empty && empty.error() == vexio::util::make_error_code(
-                                         vexio::util::Error::EmptyTask),
+    const auto empty = co_await nexio::async::Task<>{};
+    check(!empty && empty.error() == nexio::util::make_error_code(
+                                         nexio::util::Error::EmptyTask),
           "awaiting an empty Task<> did not return EmptyTask");
 }
 
-vexio::async::Task<> observe_parent_stop(bool &observed) {
+nexio::async::Task<> observe_parent_stop(bool &observed) {
     bool first_destroyed = false;
     bool second_destroyed = false;
-    auto result = co_await vexio::async::when_any(
+    auto result = co_await nexio::async::when_any(
         delay(1h, FrameGuard{first_destroyed}),
         delay(1h, FrameGuard{second_destroyed}));
-    check(!result && result.error() == vexio::util::make_error_code(
-                                           vexio::util::Error::Cancelled),
+    check(!result && result.error() == nexio::util::make_error_code(
+                                           nexio::util::Error::Cancelled),
           "parent stop did not cancel the group");
     check(first_destroyed && second_destroyed,
           "parent stop returned with outstanding branches");
@@ -323,8 +323,8 @@ async::Task<> observe_nested_stop(bool &observed) {
         async::when_any(delay(1h, FrameGuard{inner_destroyed}),
                         async::sleep_for(1h)),
         delay(1h, FrameGuard{outer_destroyed}));
-    check(!result && result.error() == vexio::util::make_error_code(
-                                           vexio::util::Error::Cancelled),
+    check(!result && result.error() == nexio::util::make_error_code(
+                                           nexio::util::Error::Cancelled),
           "parent stop did not cancel the nested group");
     check(inner_destroyed && outer_destroyed,
           "parent stop returned before nested branches were destroyed");
@@ -345,18 +345,18 @@ async::Task<> test_scope_stop() {
 } // namespace
 
 int main() {
-    auto &loop = vexio::async::Loop::current();
-    const auto empty = vexio::async::spawn(vexio::async::Task<>{});
-    check(!empty && empty.error() == vexio::util::make_error_code(
-                                         vexio::util::Error::EmptyTask),
+    auto &loop = nexio::async::Loop::current();
+    const auto empty = nexio::async::spawn(nexio::async::Task<>{});
+    check(!empty && empty.error() == nexio::util::make_error_code(
+                                         nexio::util::Error::EmptyTask),
           "spawn did not report an empty task");
-    const auto submitted = vexio::async::spawn(test_await_empty_task());
+    const auto submitted = nexio::async::spawn(test_await_empty_task());
     check(submitted.has_value(), "spawn failed");
-    check(vexio::async::spawn(test_immediate_winner()).has_value(),
+    check(nexio::async::spawn(test_immediate_winner()).has_value(),
           "spawn failed");
-    check(vexio::async::spawn(test_winner_failure()).has_value(),
+    check(nexio::async::spawn(test_winner_failure()).has_value(),
           "spawn failed");
-    check(vexio::async::spawn(test_partial_submission()).has_value(),
+    check(nexio::async::spawn(test_partial_submission()).has_value(),
           "spawn failed");
     check(async::spawn(test_nested_winner()).has_value(), "spawn failed");
     check(async::spawn(test_outer_timeout()).has_value(), "spawn failed");
@@ -366,7 +366,7 @@ int main() {
     check(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) == 0,
           "socketpair failed");
     test_cancel_pending(loop, fds[0]);
-    check(vexio::async::spawn(test_timer_wins(fds[0], fds[1])).has_value(),
+    check(nexio::async::spawn(test_timer_wins(fds[0], fds[1])).has_value(),
           "spawn failed");
     check(loop.run_until_idle().has_value(), "Loop::run_until_idle failed");
     check(async::spawn(test_mixed_awaitables(fds[0], fds[1])).has_value(),

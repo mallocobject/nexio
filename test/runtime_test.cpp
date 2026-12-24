@@ -1,6 +1,6 @@
-#include "vexio/async/runtime.hpp"
-#include "vexio/async/sleep.hpp"
-#include "vexio/async/when_any.hpp"
+#include "nexio/async/runtime.hpp"
+#include "nexio/async/sleep.hpp"
+#include "nexio/async/when_any.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -15,13 +15,13 @@
 #include <utility>
 
 namespace {
-namespace async = vexio::async;
+namespace async = nexio::async;
 using async::Loop;
 using async::Runtime;
 using async::Task;
-using vexio::util::Error;
-using vexio::util::Expected;
-using vexio::util::Unexpected;
+using nexio::util::Error;
+using nexio::util::Expected;
+using nexio::util::Unexpected;
 using namespace std::chrono_literals;
 
 static_assert(!std::is_default_constructible_v<Runtime>);

@@ -1,7 +1,7 @@
-#include "vexio/async/io.hpp"
-#include "vexio/async/sleep.hpp"
-#include "vexio/async/when_any.hpp"
-#include "vexio/util/unique_fd.hpp"
+#include "nexio/async/io.hpp"
+#include "nexio/async/sleep.hpp"
+#include "nexio/async/when_any.hpp"
+#include "nexio/util/unique_fd.hpp"
 #include <array>
 #include <chrono>
 #include <coroutine>
@@ -16,7 +16,7 @@
 #include <variant>
 
 namespace {
-namespace async = vexio::async;
+namespace async = nexio::async;
 using async::Loop;
 using async::Task;
 using namespace std::chrono_literals;
@@ -66,8 +66,8 @@ struct Probe {
 
 Task<> check_publication(bool &finished) {
     auto empty = co_await Task<>{};
-    check(!empty && empty.error() == vexio::util::make_error_code(
-                                         vexio::util::Error::EmptyTask),
+    check(!empty && empty.error() == nexio::util::make_error_code(
+                                         nexio::util::Error::EmptyTask),
           "empty child deferred");
     Probe probe;
     co_awaits probe;
@@ -102,7 +102,7 @@ struct Batch {
         return false;
     }
 
-    static vexio::util::Expected<>
+    static nexio::util::Expected<>
     complete(async::detail::TaskPromiseBase &task, void *context) noexcept {
         check(!task.exception, "test coroutine failed");
         task.handle.destroy();
@@ -271,8 +271,8 @@ Task<> race_parent(Race &race) {
     check(race.destroyed[0] && race.destroyed[1] && !race.resumed,
           "parent resumed early or twice");
     if (race.mode == RaceMode::Cancel) {
-        check(!result && result.error() == vexio::util::make_error_code(
-                                               vexio::util::Error::Cancelled),
+        check(!result && result.error() == nexio::util::make_error_code(
+                                               nexio::util::Error::Cancelled),
               "completion overwrote upstream cancellation");
     } else {
         check(result && ((result->index() == 0 && std::get<0>(*result) == 0) ||
@@ -306,8 +306,8 @@ Task<> wait_fd(int fd, std::thread::id &resumed) {
 Task<> wait_timer(bool cancel, std::thread::id &resumed) {
     const auto result = co_await async::sleep_for(cancel ? 1h : 0ms);
     check(cancel ? (!result &&
-                    result.error() == vexio::util::make_error_code(
-                                          vexio::util::Error::Cancelled))
+                    result.error() == nexio::util::make_error_code(
+                                          nexio::util::Error::Cancelled))
                  : result.has_value(),
           "wrong wait result");
     resumed = std::this_thread::get_id();
@@ -321,7 +321,7 @@ Task<> spill_waiters() {
 }
 
 void test_waiters(Loop &loop) {
-    vexio::util::UniqueFd fd{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
+    nexio::util::UniqueFd fd{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
     std::array<std::thread::id, 3> resumed{};
     std::stop_source stop;
     check(fd >= 0 && async::spawn(wait_fd(fd, resumed[0])) &&
@@ -348,7 +348,7 @@ int main() {
     const auto empty = async::spawn(Task<>{});
     check(!empty &&
               empty.error() ==
-                  vexio::util::make_error_code(vexio::util::Error::EmptyTask) &&
+                  nexio::util::make_error_code(nexio::util::Error::EmptyTask) &&
               loop.empty(),
           "empty spawn entered the queue");
     bool finished = false;

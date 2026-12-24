@@ -1,6 +1,6 @@
-#include "vexio/async/io.hpp"
-#include "vexio/async/loop.hpp"
-#include "vexio/util/expected.hpp"
+#include "nexio/async/io.hpp"
+#include "nexio/async/loop.hpp"
+#include "nexio/util/expected.hpp"
 #include <chrono>
 #include <cstdio>
 #include <sys/socket.h>
@@ -9,9 +9,9 @@
 
 using namespace std::chrono_literals;
 
-vexio::async::Task<>
-reader(int fd, char *buf, size_t n, vexio::util::Expected<size_t> &result) {
-    result = co_await vexio::async::read(fd, buf, n);
+nexio::async::Task<>
+reader(int fd, char *buf, size_t n, nexio::util::Expected<size_t> &result) {
+    result = co_await nexio::async::read(fd, buf, n);
 }
 
 int main() {
@@ -22,10 +22,10 @@ int main() {
     }
 
     char buf[128]{};
-    vexio::util::Expected<size_t> result;
-    auto &loop = vexio::async::Loop::current();
+    nexio::util::Expected<size_t> result;
+    auto &loop = nexio::async::Loop::current();
     if (auto submitted =
-            vexio::async::spawn(reader(sv[0], buf, sizeof(buf) - 1, result));
+            nexio::async::spawn(reader(sv[0], buf, sizeof(buf) - 1, result));
         !submitted) {
         std::fprintf(
             stderr, "spawn: %s\n", submitted.error().message().c_str());
@@ -34,14 +34,14 @@ int main() {
         return 1;
     }
 
-    vexio::util::Expected<> writer_result;
+    nexio::util::Expected<> writer_result;
     auto th = std::thread{[&]() {
         std::this_thread::sleep_for(3s);
-        auto &writer_loop = vexio::async::Loop::current();
+        auto &writer_loop = nexio::async::Loop::current();
         auto submitted =
-            vexio::async::spawn(vexio::async::write(sv[1], "hello vexio!", 12));
+            nexio::async::spawn(nexio::async::write(sv[1], "hello nexio!", 12));
         writer_result = submitted ? writer_loop.run_until_idle()
-                                  : vexio::util::Unexpected{submitted.error()};
+                                  : nexio::util::Unexpected{submitted.error()};
         if (!writer_result) {
             ::shutdown(sv[1], SHUT_WR);
         }

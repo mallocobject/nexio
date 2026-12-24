@@ -1,5 +1,5 @@
-#include "vexio/async/loop.hpp"
-#include "vexio/http/server.hpp"
+#include "nexio/async/loop.hpp"
+#include "nexio/http/server.hpp"
 #include <cstdio>
 #include <functional>
 #include <stdexcept>
@@ -10,11 +10,11 @@
 #include <utility>
 
 namespace {
-using vexio::http::Request;
-using vexio::http::Response;
-using vexio::http::Server;
-using vexio::util::Error;
-using Reply = vexio::async::Task<vexio::util::Expected<Response>>;
+using nexio::http::Request;
+using nexio::http::Response;
+using nexio::http::Server;
+using nexio::util::Error;
+using Reply = nexio::async::Task<nexio::util::Expected<Response>>;
 using Handler = std::function<Reply(const Request &)>;
 
 static_assert(!std::is_default_constructible_v<Server>);
@@ -29,7 +29,7 @@ void check(bool ok, const char *message) {
 
 void expect_error(Server &server, Error expected) {
     const auto result = server.start();
-    check(!result && result.error() == vexio::util::make_error_code(expected),
+    check(!result && result.error() == nexio::util::make_error_code(expected),
           "start() did not return the first configuration error");
 }
 
@@ -99,7 +99,7 @@ void test_bad_address_error() {
 }
 
 void test_router_path_normalization() {
-    using vexio::http::detail::Router;
+    using nexio::http::detail::Router;
     Router router;
     check(router.add("GET",
                      "/",
@@ -132,13 +132,13 @@ void test_router_path_normalization() {
         Request req;
         req.method = "GET";
         req.url_path = std::move(raw_path);
-        vexio::util::Expected<Response> out;
-        auto task = [&]() -> vexio::async::Task<> {
+        nexio::util::Expected<Response> out;
+        auto task = [&]() -> nexio::async::Task<> {
             out = co_await router.dispatch(req);
         };
-        auto spawned = vexio::async::spawn(task());
+        auto spawned = nexio::async::spawn(task());
         check(static_cast<bool>(spawned), "spawn failed");
-        auto ran = vexio::async::Loop::current().run_until_idle();
+        auto ran = nexio::async::Loop::current().run_until_idle();
         check(static_cast<bool>(ran), "loop run failed");
         check(static_cast<bool>(out), "dispatch returned error");
         return std::pair{std::move(req.url_path), std::move(out->body)};

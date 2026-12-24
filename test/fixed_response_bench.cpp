@@ -1,7 +1,7 @@
-#include "vexio/async/io.hpp"
-#include "vexio/async/runtime.hpp"
-#include "vexio/tcp/socket.hpp"
-#include "vexio/util/unique_fd.hpp"
+#include "nexio/async/io.hpp"
+#include "nexio/async/runtime.hpp"
+#include "nexio/tcp/socket.hpp"
+#include "nexio/util/unique_fd.hpp"
 #include <charconv>
 #include <csignal>
 #include <cstddef>
@@ -13,7 +13,7 @@
 #include <system_error>
 
 namespace {
-using namespace vexio;
+using namespace nexio;
 using tcp::Socket;
 using util::UniqueFd;
 
@@ -119,12 +119,12 @@ int main(int argc, char **argv) {
     std::uint16_t port = 8081;
     if (argc > 3 || (argc >= 2 && !parse_positive(argv[1], workers)) ||
         (argc == 3 && !parse_positive(argv[2], port)) ||
-        !vexio::async::Runtime::valid_worker_count(workers)) {
+        !nexio::async::Runtime::valid_worker_count(workers)) {
         std::fprintf(stderr, "Usage: %s [workers] [port]\n", argv[0]);
         return 2;
     }
     std::signal(SIGPIPE, SIG_IGN);
-    auto result = vexio::async::Runtime::instance().run(serve(port), workers);
+    auto result = nexio::async::Runtime::instance().run(serve(port), workers);
     if (!result) {
         std::fprintf(
             stderr, "Benchmark failed: %s\n", result.error().message().c_str());

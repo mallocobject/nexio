@@ -1,9 +1,9 @@
-#include "vexio/http/parser.hpp"
+#include "nexio/http/parser.hpp"
 #include <stdexcept>
 #include <string_view>
 
 namespace {
-using vexio::http::detail::Parser;
+using nexio::http::detail::Parser;
 
 void check(bool ok, const char *message) {
     if (!ok) {

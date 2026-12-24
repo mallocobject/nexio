@@ -1,9 +1,9 @@
-#include "vexio/async/io.hpp"
-#include "vexio/async/sleep.hpp"
-#include "vexio/async/when_any.hpp"
-#include "vexio/net/stream.hpp"
-#include "vexio/util/expected.hpp"
-#include "vexio/util/unique_fd.hpp"
+#include "nexio/async/io.hpp"
+#include "nexio/async/sleep.hpp"
+#include "nexio/async/when_any.hpp"
+#include "nexio/net/stream.hpp"
+#include "nexio/util/expected.hpp"
+#include "nexio/util/unique_fd.hpp"
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -23,13 +23,13 @@
 #include <utility>
 
 namespace {
-using vexio::async::Loop;
-using vexio::async::Task;
-using vexio::net::Stream;
-using vexio::tcp::Address;
-using vexio::tcp::Socket;
-using vexio::util::Expected;
-using vexio::util::UniqueFd;
+using nexio::async::Loop;
+using nexio::async::Task;
+using nexio::net::Stream;
+using nexio::tcp::Address;
+using nexio::tcp::Socket;
+using nexio::util::Expected;
+using nexio::util::UniqueFd;
 using namespace std::chrono_literals;
 using namespace std::string_view_literals;
 
@@ -68,15 +68,15 @@ template <typename T>
 Expected<T> run(Task<Expected<T>> task) {
     auto &loop = Loop::current();
     std::optional<Expected<T>> result;
-    require(vexio::async::spawn(capture(std::move(task), result)), "spawn");
+    require(nexio::async::spawn(capture(std::move(task), result)), "spawn");
     require(loop.run_until_idle(), "Loop::run_until_idle");
     return std::move(result.value());
 }
 
 Task<Expected<>> race_timeout(Task<Expected<>> task, bool &cancelled) {
     std::optional<Expected<>> result;
-    auto race = co_await vexio::async::when_any(
-        capture(std::move(task), result), vexio::async::sleep_for(100ms));
+    auto race = co_await nexio::async::when_any(
+        capture(std::move(task), result), nexio::async::sleep_for(100ms));
     cancelled = require(std::move(race), "stream timeout race").index() == 1;
     co_return std::move(result.value());
 }
@@ -113,8 +113,8 @@ bool fd_closed(int fd) {
 }
 
 bool was_cancelled(const Expected<> &result) {
-    return !result && result.error() == vexio::util::make_error_code(
-                                            vexio::util::Error::Cancelled);
+    return !result && result.error() == nexio::util::make_error_code(
+                                            nexio::util::Error::Cancelled);
 }
 
 void test_close() {
@@ -167,7 +167,7 @@ void test_read_wait_and_reuse() {
     auto &loop = Loop::current();
     for (const auto text : {"first"sv, "second"sv}) {
         std::optional<Expected<std::size_t>> result;
-        require(vexio::async::spawn(capture(stream.read(), result)), "spawn");
+        require(nexio::async::spawn(capture(stream.read(), result)), "spawn");
         require(loop.run_once(), "Loop::run_once"); // Register the read wait.
         const bool waited = !result;
         send_exact(sockets[1].get(), text);
@@ -218,7 +218,7 @@ Task<> drain_exact(int fd, std::string &output) {
     std::size_t used = 0;
     while (used < output.size()) {
         const auto count =
-            require(co_await vexio::async::read(
+            require(co_await nexio::async::read(
                         fd, output.data() + used, output.size() - used),
                     "peer async read");
         check(count > 0, "peer got early EOF");
@@ -239,8 +239,8 @@ void test_large_write(bool vectored) {
     std::optional<Expected<>> result;
     auto &loop = Loop::current();
     auto task = vectored ? stream.write_many(parts) : stream.write(expected);
-    require(vexio::async::spawn(capture(std::move(task), result)), "spawn");
-    require(vexio::async::spawn(drain_exact(sockets[1].get(), output)),
+    require(nexio::async::spawn(capture(std::move(task), result)), "spawn");
+    require(nexio::async::spawn(drain_exact(sockets[1].get(), output)),
             "spawn");
     require(loop.run_until_idle(), "Loop::run_until_idle");
     require(std::move(result.value()), "write with backpressure");
@@ -289,8 +289,8 @@ void test_send_file() {
     std::optional<Expected<>> result;
     auto &loop = Loop::current();
     auto task = stream.send_file(std::move(file), data.size());
-    require(vexio::async::spawn(capture(std::move(task), result)), "spawn");
-    require(vexio::async::spawn(drain_exact(sockets[1], output)), "spawn");
+    require(nexio::async::spawn(capture(std::move(task), result)), "spawn");
+    require(nexio::async::spawn(drain_exact(sockets[1], output)), "spawn");
     require(loop.run_until_idle(), "Loop::run_until_idle");
     require(std::move(result.value()), "send_file with backpressure");
     check(output == "head" + data && recv_available(sockets[1]).empty(),
@@ -305,8 +305,8 @@ void test_send_file_short_source() {
     const int fd = file.get();
     auto result = run(stream.send_file(std::move(file), 4));
     check(!result &&
-              result.error() == vexio::util::make_error_code(
-                                    vexio::util::Error::InsufficientData),
+              result.error() == nexio::util::make_error_code(
+                                    nexio::util::Error::InsufficientData),
           "short source did not report early EOF");
     check(recv_available(sockets[1]) == "abc" && fd_closed(fd),
           "short source leaked fd or corrupted bytes");
@@ -376,8 +376,8 @@ void test_half_close_flushes_pending_data() {
     std::string output(expected.size(), '\0');
     std::optional<Expected<>> result;
     auto &loop = Loop::current();
-    require(vexio::async::spawn(capture(stream.shutdown(), result)), "spawn");
-    require(vexio::async::spawn(drain_exact(sockets[1].get(), output)),
+    require(nexio::async::spawn(capture(stream.shutdown(), result)), "spawn");
+    require(nexio::async::spawn(drain_exact(sockets[1].get(), output)),
             "spawn");
     require(loop.run_until_idle(), "Loop::run_until_idle");
     require(std::move(result.value()), "flush and half-close");
@@ -431,7 +431,7 @@ void test_tcp_loopback() {
 
     std::string reply(5, '\0');
     auto &loop = Loop::current();
-    require(vexio::async::spawn(drain_exact(client.get(), reply)), "spawn");
+    require(nexio::async::spawn(drain_exact(client.get(), reply)), "spawn");
     require(loop.run_until_idle(), "Loop::run_until_idle");
     check(reply == "reply", "bad TCP reply");
     wait_ready(client.get(), POLLIN);

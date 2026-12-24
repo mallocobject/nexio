@@ -1,16 +1,16 @@
-#include "vexio/async/loop.hpp"
-#include "vexio/async/sleep.hpp"
-#include "vexio/async/task.hpp"
-#include "vexio/async/when_any.hpp"
-#include "vexio/http/response.hpp"
-#include "vexio/http/sender.hpp"
-#include "vexio/http/server.hpp"
-#include "vexio/http/sse.hpp"
-#include "vexio/net/stream.hpp"
-#include "vexio/tcp/address.hpp"
-#include "vexio/tcp/socket.hpp"
-#include "vexio/util/expected.hpp"
-#include "vexio/util/unique_fd.hpp"
+#include "nexio/async/loop.hpp"
+#include "nexio/async/sleep.hpp"
+#include "nexio/async/task.hpp"
+#include "nexio/async/when_any.hpp"
+#include "nexio/http/response.hpp"
+#include "nexio/http/sender.hpp"
+#include "nexio/http/server.hpp"
+#include "nexio/http/sse.hpp"
+#include "nexio/net/stream.hpp"
+#include "nexio/tcp/address.hpp"
+#include "nexio/tcp/socket.hpp"
+#include "nexio/util/expected.hpp"
+#include "nexio/util/unique_fd.hpp"
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -31,20 +31,20 @@
 
 namespace {
 using namespace std::chrono_literals;
-using vexio::async::Loop;
-using vexio::async::Task;
-using vexio::http::Request;
-using vexio::http::Response;
-using vexio::http::Server;
-using vexio::http::SseWriter;
-using vexio::http::detail::ResponseType;
-using vexio::http::detail::Sender;
-using vexio::net::Stream;
-using vexio::tcp::Address;
-using vexio::tcp::Socket;
-using vexio::util::Error;
-using vexio::util::Expected;
-using vexio::util::UniqueFd;
+using nexio::async::Loop;
+using nexio::async::Task;
+using nexio::http::Request;
+using nexio::http::Response;
+using nexio::http::Server;
+using nexio::http::SseWriter;
+using nexio::http::detail::ResponseType;
+using nexio::http::detail::Sender;
+using nexio::net::Stream;
+using nexio::tcp::Address;
+using nexio::tcp::Socket;
+using nexio::util::Error;
+using nexio::util::Expected;
+using nexio::util::UniqueFd;
 
 static_assert(std::is_nothrow_move_constructible_v<Response>);
 static_assert(std::is_nothrow_move_assignable_v<Response>);
@@ -254,15 +254,15 @@ void test_sse_writer_framing_and_validation() {
                 co_await sse.send_event("ok", "x", std::string_view{"1\0x", 3});
             check(!bad_event &&
                       bad_event.error() ==
-                          vexio::util::make_error_code(Error::InvalidOperation),
+                          nexio::util::make_error_code(Error::InvalidOperation),
                   "event with newline must fail");
             check(!bad_id_nl &&
                       bad_id_nl.error() ==
-                          vexio::util::make_error_code(Error::InvalidOperation),
+                          nexio::util::make_error_code(Error::InvalidOperation),
                   "id with newline must fail");
             check(!bad_id_nul &&
                       bad_id_nul.error() ==
-                          vexio::util::make_error_code(Error::InvalidOperation),
+                          nexio::util::make_error_code(Error::InvalidOperation),
                   "id with NUL must fail");
 
             // 显式 finish 幂等，之后再次写入必须拒绝。
@@ -272,11 +272,11 @@ void test_sse_writer_framing_and_validation() {
             auto chunk_after_finish = co_await sse.write_chunk("late");
             check(!after_finish &&
                       after_finish.error() ==
-                          vexio::util::make_error_code(Error::InvalidOperation),
+                          nexio::util::make_error_code(Error::InvalidOperation),
                   "send_data after finish must fail");
             check(!chunk_after_finish &&
                       chunk_after_finish.error() ==
-                          vexio::util::make_error_code(Error::InvalidOperation),
+                          nexio::util::make_error_code(Error::InvalidOperation),
                   "write_chunk after finish must fail");
             finished_checks_ok = sse.finished() && !sse.should_close();
             co_return {};
@@ -288,7 +288,7 @@ void test_sse_writer_framing_and_validation() {
         pair.server.write_fd.reset();
     };
 
-    require(vexio::async::spawn(runner()));
+    require(nexio::async::spawn(runner()));
     require(Loop::current().run_until_idle());
 
     check(finished_checks_ok, "writer finish state check failed");
@@ -321,8 +321,8 @@ void test_mid_stream_error_omits_zero_chunk() {
 
     auto res = Response{}.with_sse([](SseWriter &sse) -> Task<Expected<>> {
         co_awaits sse.send_data("part-1");
-        co_return vexio::util::Unexpected{
-            vexio::util::make_error_code(Error::BrokenPipe)};
+        co_return nexio::util::Unexpected{
+            nexio::util::make_error_code(Error::BrokenPipe)};
     });
 
     auto runner = [&]() -> Task<> {
@@ -331,11 +331,11 @@ void test_mid_stream_error_omits_zero_chunk() {
         pair.server.write_fd.reset();
     };
 
-    require(vexio::async::spawn(runner()));
+    require(nexio::async::spawn(runner()));
     require(Loop::current().run_until_idle());
 
     check(!send_result && send_result.error() ==
-                              vexio::util::make_error_code(Error::BrokenPipe),
+                              nexio::util::make_error_code(Error::BrokenPipe),
           "stream handler error must propagate");
 
     const auto raw = read_all_until_eof(pair.peer.get());
@@ -355,10 +355,10 @@ void test_wait_disconnect_with_when_any() {
     auto res = Response{}.keep_alive(true).with_sse(
         [&](SseWriter &sse) -> Task<Expected<>> {
             co_awaits sse.send_data("first");
-            auto raced = co_await vexio::async::when_any(
-                vexio::async::sleep_for(5s), sse.wait_disconnect());
+            auto raced = co_await nexio::async::when_any(
+                nexio::async::sleep_for(5s), sse.wait_disconnect());
             if (!raced) {
-                co_return vexio::util::Unexpected{raced.error()};
+                co_return nexio::util::Unexpected{raced.error()};
             }
             saw_disconnect = (raced->index() == 1);
             writer_marked_disconnected =
@@ -373,15 +373,15 @@ void test_wait_disconnect_with_when_any() {
     };
 
     auto peer_task = [&]() -> Task<> {
-        co_await vexio::async::sleep_for(20ms);
+        co_await nexio::async::sleep_for(20ms);
         // 模拟客户端在收到首个 chunk 后发送冗余数据并断开连接。
         write_all(pair.peer.get(), "ignored");
-        co_await vexio::async::sleep_for(10ms);
+        co_await nexio::async::sleep_for(10ms);
         pair.peer.reset();
     };
 
-    require(vexio::async::spawn(server_task()));
-    require(vexio::async::spawn(peer_task()));
+    require(nexio::async::spawn(server_task()));
+    require(nexio::async::spawn(peer_task()));
     require(Loop::current().run_until_idle());
 
     check(saw_disconnect && writer_marked_disconnected,
@@ -459,8 +459,8 @@ void test_http_server_sse_end_to_end() {
                          co_return Response{}.with_sse(
                              [notify_wr](SseWriter &sse) -> Task<Expected<>> {
                                  co_awaits sse.send_data("ready");
-                                 auto raced = co_await vexio::async::when_any(
-                                     vexio::async::sleep_for(10s),
+                                 auto raced = co_await nexio::async::when_any(
+                                     nexio::async::sleep_for(10s),
                                      sse.wait_disconnect());
                                  if (raced && raced->index() == 1) {
                                      const char mark = 'D';

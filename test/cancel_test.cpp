@@ -1,10 +1,10 @@
-#include "vexio/async/io.hpp"
-#include "vexio/async/loop.hpp"
-#include "vexio/async/scheduler.hpp"
-#include "vexio/async/sleep.hpp"
-#include "vexio/async/task.hpp"
-#include "vexio/async/when_any.hpp"
-#include "vexio/util/expected.hpp"
+#include "nexio/async/io.hpp"
+#include "nexio/async/loop.hpp"
+#include "nexio/async/scheduler.hpp"
+#include "nexio/async/sleep.hpp"
+#include "nexio/async/task.hpp"
+#include "nexio/async/when_any.hpp"
+#include "nexio/util/expected.hpp"
 #include <array>
 #include <atomic>
 #include <barrier>
@@ -22,10 +22,10 @@
 using namespace std::chrono_literals;
 
 namespace {
-namespace async = vexio::async;
+namespace async = nexio::async;
 
 static_assert(std::same_as<decltype(async::spawn(async::Task<>{})),
-                           vexio::util::Expected<>>);
+                           nexio::util::Expected<>>);
 
 void check(bool condition, const char *message) {
     if (!condition) {
@@ -34,15 +34,15 @@ void check(bool condition, const char *message) {
 }
 
 template <typename T>
-void require_spawn(vexio::async::Task<T> task, std::stop_token token = {}) {
-    auto result = vexio::async::spawn(std::move(task), std::move(token));
+void require_spawn(nexio::async::Task<T> task, std::stop_token token = {}) {
+    auto result = nexio::async::spawn(std::move(task), std::move(token));
     check(result.has_value(), "spawn failed");
 }
 
 template <typename T>
-bool cancelled(const vexio::util::Expected<T> &result) {
-    return !result && result.error() == vexio::util::make_error_code(
-                                            vexio::util::Error::Cancelled);
+bool cancelled(const nexio::util::Expected<T> &result) {
+    return !result && result.error() == nexio::util::make_error_code(
+                                            nexio::util::Error::Cancelled);
 }
 
 struct SocketPair {
@@ -59,7 +59,7 @@ struct SocketPair {
     }
 };
 
-vexio::async::Task<int> mark_started(bool &started) {
+nexio::async::Task<int> mark_started(bool &started) {
     started = true;
     co_return 42;
 }
@@ -96,21 +96,21 @@ void test_concurrent_loops() {
     }
 }
 
-vexio::async::Task<>
-read_branch(int fd, char &byte, vexio::util::Expected<size_t> &result) {
-    result = co_await vexio::async::read(fd, &byte, 1);
+nexio::async::Task<>
+read_branch(int fd, char &byte, nexio::util::Expected<size_t> &result) {
+    result = co_await nexio::async::read(fd, &byte, 1);
 }
 
-vexio::async::Task<> write_branch(int fd,
-                                  vexio::util::Expected<size_t> &result) {
-    result = co_await vexio::async::write(fd, "v", 1);
+nexio::async::Task<> write_branch(int fd,
+                                  nexio::util::Expected<size_t> &result) {
+    result = co_await nexio::async::write(fd, "v", 1);
 }
 
-void test_large_first_ready_batch(vexio::async::Loop &loop) {
+void test_large_first_ready_batch(nexio::async::Loop &loop) {
     constexpr std::size_t count = 65;
     std::array<SocketPair, count> sockets;
     std::array<char, count> bytes{};
-    std::array<vexio::util::Expected<size_t>, count> results;
+    std::array<nexio::util::Expected<size_t>, count> results;
     for (std::size_t i = 0; i < count; ++i) {
         require_spawn(read_branch(sockets[i].fds[0], bytes[i], results[i]));
     }
@@ -164,7 +164,7 @@ void test_external_stop(async::Loop &loop) {
     source = std::stop_source{};
     SocketPair pair;
     char byte{};
-    vexio::util::Expected<size_t> result;
+    nexio::util::Expected<size_t> result;
     require_spawn(read_branch(pair.fds[0], byte, result), source.get_token());
     check(loop.run_once() && !loop.empty(), "could not register child wait");
     check(::write(pair.fds[1], "x", 1) == 1, "socket write failed");
@@ -191,7 +191,7 @@ void test_remote_stop() {
     struct State {
         SocketPair pair;
         char byte{};
-        vexio::util::Expected<size_t> result;
+        nexio::util::Expected<size_t> result;
         bool timer = false;
         bool nested = false;
     };
@@ -242,14 +242,14 @@ async::Task<> test_scope_inheritance() {
 }
 
 async::Task<> consecutive_timers(bool &first_finished,
-                                 vexio::util::Expected<> &second) {
+                                 nexio::util::Expected<> &second) {
     first_finished = (co_await async::sleep_for(0ns)).has_value();
     second = co_await async::sleep_for(1h);
 }
 
 async::Task<> test_cancel_second_wait() {
     bool first_finished = false;
-    vexio::util::Expected<> second;
+    nexio::util::Expected<> second;
     auto race = co_await async::when_any(
         consecutive_timers(first_finished, second), async::sleep_for(0ns));
     check(race && race->index() == 1 && first_finished && cancelled(second),
@@ -271,7 +271,7 @@ async::Task<> signal_reader(int fd, SignalState &state) {
 
 async::Task<> race_read(SignalState &state) {
     SocketPair sockets;
-    vexio::util::Expected<size_t> result;
+    nexio::util::Expected<size_t> result;
     char byte{};
     auto race =
         co_await async::when_any(read_branch(sockets.fds[0], byte, result),
@@ -310,7 +310,7 @@ async::Task<> test_write_cancellation() {
     check(errno == EAGAIN || errno == EWOULDBLOCK,
           "socket send buffer did not fill");
 
-    vexio::util::Expected<size_t> result;
+    nexio::util::Expected<size_t> result;
     auto race = co_await async::when_any(write_branch(sockets.fds[0], result),
                                          async::sleep_for(0ns));
     check(race && race->index() == 1 && cancelled(result),

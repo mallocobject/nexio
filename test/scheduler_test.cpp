@@ -1,5 +1,5 @@
+#include "nexio/async/scheduler.hpp"
 #include "ready_queue_test.hpp"
-#include "vexio/async/scheduler.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -101,7 +101,7 @@ void test_budget(async::Loop &loop) {
 }
 
 async::Task<int> fail() {
-    co_return vexio::util::Unexpected{
+    co_return nexio::util::Unexpected{
         std::make_error_code(std::errc::permission_denied)};
 }
 

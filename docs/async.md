@@ -1,22 +1,22 @@
 # Async 层
 
-`vexio::async` 是 Vexio 的 Linux C++23 异步协程核心层，提供基于 `epoll`、定时器与多线程工作窃取调度的协作式并发原语。每个进程共享一个 `vexio::async::Runtime` 单例，调用线程本身也计入 Worker 数：
+`nexio::async` 是 Nexio 的 Linux C++23 异步协程核心层，提供基于 `epoll`、定时器与多线程工作窃取调度的协作式并发原语。每个进程共享一个 `nexio::async::Runtime` 单例，调用线程本身也计入 Worker 数：
 
 ```cpp
-#include <vexio/vexio.hpp>
+#include <nexio/nexio.hpp>
 
-vexio::async::Task<> app() {
+nexio::async::Task<> app() {
     co_return;
 }
 
 int main() {
-    auto result = vexio::async::Runtime::instance().run(app(), 4);
+    auto result = nexio::async::Runtime::instance().run(app(), 4);
     return result ? 0 : 1;
 }
 ```
 
-- 核心入口：`<vexio/vexio.hpp>`（包含 `awaitable.hpp`、`runtime.hpp`、`task.hpp`、`when_any.hpp`）
-- 异步 I/O 与定时：`<vexio/async/io.hpp>`、`<vexio/async/sleep.hpp>`
+- 核心入口：`<nexio/nexio.hpp>`（包含 `awaitable.hpp`、`runtime.hpp`、`task.hpp`、`when_any.hpp`）
+- 异步 I/O 与定时：`<nexio/async/io.hpp>`、`<nexio/async/sleep.hpp>`
 
 ## 组件总览
 
@@ -74,11 +74,11 @@ int main() {
 **1. 单重 `co_await`：短路同步 `Expected` 调用**
 
 ```cpp
-#include <vexio/vexio.hpp>
-#include <vexio/tcp/socket.hpp>
-#include <vexio/util/unique_fd.hpp>
+#include <nexio/nexio.hpp>
+#include <nexio/tcp/socket.hpp>
+#include <nexio/util/unique_fd.hpp>
 
-using namespace vexio;
+using namespace nexio;
 
 async::Task<util::Expected<>> prepare_listener(std::uint16_t port) {
     // 任意一步返回错误码时立即短路，已创建的 UniqueFd 随协程帧销毁自动 close
@@ -93,12 +93,12 @@ async::Task<util::Expected<>> prepare_listener(std::uint16_t port) {
 **2. 双重 `co_awaits`：串联异步任务、I/O 与只移返回值**
 
 ```cpp
-#include <vexio/vexio.hpp>
-#include <vexio/async/sleep.hpp>
+#include <nexio/nexio.hpp>
+#include <nexio/async/sleep.hpp>
 #include <chrono>
 #include <memory>
 
-using namespace vexio;
+using namespace nexio;
 using namespace std::chrono_literals;
 
 async::Task<std::unique_ptr<int>> load_value() {
@@ -117,12 +117,12 @@ async::Task<int> pipeline() {
 **3. 配合 `when_any`：直接解包竞态结果**
 
 ```cpp
-#include <vexio/vexio.hpp>
-#include <vexio/async/io.hpp>
-#include <vexio/async/sleep.hpp>
+#include <nexio/nexio.hpp>
+#include <nexio/async/io.hpp>
+#include <nexio/async/sleep.hpp>
 #include <chrono>
 
-using namespace vexio;
+using namespace nexio;
 using namespace std::chrono_literals;
 
 async::Task<util::Expected<std::size_t>>
@@ -160,7 +160,7 @@ async::Task<> handle_client(int fd) {
 
 ### `spawn`
 
-`vexio::async::spawn(Task<T> task, std::stop_token token = {})` 将独立协程投递到当前线程的 `Loop::current()`：
+`nexio::async::spawn(Task<T> task, std::stop_token token = {})` 将独立协程投递到当前线程的 `Loop::current()`：
 
 - **仅限本线程投递**：`spawn` 总是写入调用线程的本地队列，不支持从外部线程直接向其他线程投递（调度器在多 Worker 下会自动通过工作窃取平衡负载）。
 - **空任务检查**：传入默认构造或已移走的空 `Task` 返回 `Error::EmptyTask`。
@@ -171,7 +171,7 @@ async::Task<> handle_client(int fd) {
 
 ### `when_any` 与 `Awaitable`
 
-`vexio::async::when_any(args...)` 并发执行多个分支并等待首个完成者，返回 `WhenAnyResult<Ts...>`（即 `util::Expected<std::variant<...>>`，其中 `void` 分支映射为 `std::monostate`）：
+`nexio::async::when_any(args...)` 并发执行多个分支并等待首个完成者，返回 `WhenAnyResult<Ts...>`（即 `util::Expected<std::variant<...>>`，其中 `void` 分支映射为 `std::monostate`）：
 
 - **混合与嵌套**：支持直接传入 `Task<T>`、`sleep_for(...)`、`FdAwaiter`、内层 `when_any(...)` 或任何满足 `async::Awaitable` 的对象；非 `Task` 参数会自动包装为惰性任务。
 - **结构化取消与清理**：
@@ -180,11 +180,11 @@ async::Task<> handle_client(int fd) {
   - 仅胜出分支的错误或异常会返回/重抛给调用方，其余分支在清理阶段产生的错误或异常会被丢弃。
 
 ```cpp
-#include <vexio/vexio.hpp>
-#include <vexio/async/sleep.hpp>
+#include <nexio/nexio.hpp>
+#include <nexio/async/sleep.hpp>
 #include <chrono>
 
-using namespace vexio;
+using namespace nexio;
 using namespace std::chrono_literals;
 
 async::Task<int> fetch_primary();

@@ -1,11 +1,11 @@
 #pragma once
 
-#include "vexio/async/task.hpp"
+#include "nexio/async/task.hpp"
 #include <cstddef>
 #include <stdexcept>
 
 namespace queue_test {
-namespace async = vexio::async;
+namespace async = nexio::async;
 using async::detail::GlobalQueue;
 using async::detail::Idle;
 using async::detail::LocalQueue;

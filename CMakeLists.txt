@@ -8,25 +8,25 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR
     find_program(CMAKE_CXX_COMPILER NAMES g++-14 REQUIRED)
 endif()
 
-project(vexio LANGUAGES CXX)
+project(nexio LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(Threads REQUIRED)
 
-add_library(vexio INTERFACE)
-add_library(vexio::vexio ALIAS vexio)
+add_library(nexio INTERFACE)
+add_library(nexio::nexio ALIAS nexio)
 
-target_compile_features(vexio INTERFACE cxx_std_23)
-target_link_libraries(vexio INTERFACE Threads::Threads)
+target_compile_features(nexio INTERFACE cxx_std_23)
+target_link_libraries(nexio INTERFACE Threads::Threads)
 
-target_include_directories(vexio INTERFACE
+target_include_directories(nexio INTERFACE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    target_compile_options(vexio INTERFACE -fcoroutines)
+    target_compile_options(nexio INTERFACE -fcoroutines)
 endif()
 
 add_subdirectory(test)

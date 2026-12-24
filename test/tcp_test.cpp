@@ -1,6 +1,6 @@
-#include "vexio/async/io.hpp"
-#include "vexio/tcp/socket.hpp"
-#include "vexio/util/expected.hpp"
+#include "nexio/async/io.hpp"
+#include "nexio/tcp/socket.hpp"
+#include "nexio/util/expected.hpp"
 #include <arpa/inet.h>
 #include <array>
 #include <cerrno>
@@ -14,8 +14,8 @@
 #include <utility>
 
 namespace {
-using vexio::tcp::Address;
-using vexio::tcp::Socket;
+using nexio::tcp::Address;
+using nexio::tcp::Socket;
 
 void check(bool condition, const char *message) {
     if (!condition) {
@@ -24,7 +24,7 @@ void check(bool condition, const char *message) {
 }
 
 template <typename T>
-T require(vexio::util::Expected<T> result, const char *operation) {
+T require(nexio::util::Expected<T> result, const char *operation) {
     if (!result) {
         throw std::system_error(result.error(), operation);
     }
@@ -96,8 +96,8 @@ void test_address() {
                                 "::1"}) {
         const auto result = Address::parse(ip, 80);
         check(!result &&
-                  result.error() == vexio::util::make_error_code(
-                                        vexio::util::Error::InvalidAddress),
+                  result.error() == nexio::util::make_error_code(
+                                        nexio::util::Error::InvalidAddress),
               "invalid IPv4 did not return InvalidAddress");
     }
 }
@@ -123,7 +123,7 @@ void test_socket_options() {
     check_fd_flags(fd.get());
 
     struct Option {
-        vexio::util::Expected<> (*set)(int, bool);
+        nexio::util::Expected<> (*set)(int, bool);
         int level;
         int name;
         const char *label;
@@ -159,8 +159,8 @@ void test_socket_options() {
           "close did not release the descriptor");
     const auto result = socket.check_socket_error(closed_fd);
     check(!result &&
-              result.error() == vexio::util::make_error_code(
-                                    vexio::util::Error::InvalidOperation),
+              result.error() == nexio::util::make_error_code(
+                                    nexio::util::Error::InvalidOperation),
           "bad descriptor did not report InvalidOperation");
 }
 
@@ -172,12 +172,12 @@ void wait_ready(int fd, short events) {
           "unexpected TCP readiness event");
 }
 
-vexio::async::Task<> receive(int fd, std::string_view expected) {
+nexio::async::Task<> receive(int fd, std::string_view expected) {
     std::array<char, 16> bytes{};
     std::size_t received = 0;
     while (received < expected.size()) {
         const auto count =
-            require(co_await vexio::async::read(
+            require(co_await nexio::async::read(
                         fd, bytes.data() + received, bytes.size() - received),
                     "async TCP read");
         check(count != 0, "TCP stream ended in the middle of a message");
@@ -187,10 +187,10 @@ vexio::async::Task<> receive(int fd, std::string_view expected) {
           "wrong TCP payload");
 }
 
-vexio::async::Task<> exchange_data(int client, int server) {
-    const std::string_view request{"vexio\0tcp", 9};
+nexio::async::Task<> exchange_data(int client, int server) {
+    const std::string_view request{"nexio\0tcp", 9};
     const std::string_view response{"reply"};
-    check(require(co_await vexio::async::write(
+    check(require(co_await nexio::async::write(
                       client, request.data(), request.size()),
                   "async TCP request write") == request.size(),
           "incomplete TCP request write");
@@ -198,10 +198,10 @@ vexio::async::Task<> exchange_data(int client, int server) {
 
     require(Socket{}.shutdown(client), "shutdown(SHUT_WR)");
     char byte{};
-    check(require(co_await vexio::async::read(server, &byte, 1),
+    check(require(co_await nexio::async::read(server, &byte, 1),
                   "async TCP EOF read") == 0,
           "peer did not receive EOF after half-close");
-    check(require(co_await vexio::async::write(
+    check(require(co_await nexio::async::write(
                       server, response.data(), response.size()),
                   "async TCP response write") == response.size(),
           "incomplete TCP response write");
@@ -249,8 +249,8 @@ void test_loopback() {
                   endpoint,
           "connected endpoints disagree with listener address");
 
-    auto &loop = vexio::async::Loop::current();
-    require(vexio::async::spawn(exchange_data(client.get(), server.get())),
+    auto &loop = nexio::async::Loop::current();
+    require(nexio::async::spawn(exchange_data(client.get(), server.get())),
             "spawn");
     require(loop.run_until_idle(), "Loop::run_until_idle");
 }

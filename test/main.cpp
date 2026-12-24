@@ -1,12 +1,12 @@
-#include "vexio/async/task.hpp"
-#include "vexio/http/request.hpp"
-#include "vexio/http/response.hpp"
-#include "vexio/http/server.hpp"
-#include "vexio/util/expected.hpp"
-#include "vexio/vexio.hpp"
+#include "nexio/async/task.hpp"
+#include "nexio/http/request.hpp"
+#include "nexio/http/response.hpp"
+#include "nexio/http/server.hpp"
+#include "nexio/nexio.hpp"
+#include "nexio/util/expected.hpp"
 #include <print>
 
-using namespace vexio;
+using namespace nexio;
 
 // HTTP/1.1 200 OK
 // Content-Type: text/html; charset=utf-8

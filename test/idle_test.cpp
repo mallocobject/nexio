@@ -1,8 +1,8 @@
+#include "nexio/async/idle.hpp"
+#include "nexio/async/scheduler.hpp"
+#include "nexio/async/sleep.hpp"
+#include "nexio/util/unique_fd.hpp"
 #include "ready_queue_test.hpp"
-#include "vexio/async/idle.hpp"
-#include "vexio/async/scheduler.hpp"
-#include "vexio/async/sleep.hpp"
-#include "vexio/util/unique_fd.hpp"
 #include <array>
 #include <barrier>
 #include <cerrno>
@@ -37,7 +37,7 @@ void test_idle_after_miss() {
     TaskPromiseBase task;
     other.push(task, GlobalQueue::shared());
     Idle::shared().notify_one();
-    vexio::util::UniqueFd fd{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
+    nexio::util::UniqueFd fd{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
     check(fd >= 0 && context.idle.park(fd) && scheduler.has_shared_work(),
           "missed publication between a failed steal and park");
     context.idle.unpark();
@@ -47,8 +47,8 @@ void test_idle_after_miss() {
 void test_idle_handoff() {
     Idle idle;
     Idle::WorkerState first{idle}, second{idle}, searcher{idle};
-    vexio::util::UniqueFd a{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
-    vexio::util::UniqueFd b{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
+    nexio::util::UniqueFd a{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
+    nexio::util::UniqueFd b{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
     check(a >= 0 && b >= 0 && first.park(a) && second.park(b),
           "failed to register sleepers");
     check(searcher.try_search(3), "initial search denied");
@@ -76,7 +76,7 @@ void test_park_publication_race() {
     LocalQueue local;
     GlobalQueue global;
     TaskPromiseBase task;
-    vexio::util::UniqueFd fd{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
+    nexio::util::UniqueFd fd{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
     check(fd >= 0, "eventfd failed");
     std::barrier sync{2};
     std::jthread publisher([&] {
@@ -108,7 +108,7 @@ void test_io_batch_notification() {
     LocalQueue other;
     WorkerRegistry::Registration peer{WorkerRegistry::shared(), other};
     Idle::WorkerState sleeper;
-    vexio::util::UniqueFd fd{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
+    nexio::util::UniqueFd fd{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
     check(fd >= 0 && sleeper.park(fd), "failed to park batch receiver");
     std::array<TaskPromiseBase, 3> tasks;
     for (auto &task : tasks) {

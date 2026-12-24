@@ -1,11 +1,11 @@
 # HTTP 层
 
-`vexio::http` 是构建在 `vexio::net` 与 `vexio::async` 之上的 HTTP/1.1 服务端层，提供链式单例 `http::Server`、增量状态机解析器、基数树路由、普通/文件响应以及基于 `Transfer-Encoding: chunked` 的流式 SSE 推送。
+`nexio::http` 是构建在 `nexio::net` 与 `nexio::async` 之上的 HTTP/1.1 服务端层，提供链式单例 `http::Server`、增量状态机解析器、基数树路由、普通/文件响应以及基于 `Transfer-Encoding: chunked` 的流式 SSE 推送。
 
 ```cpp
-#include <vexio/http/server.hpp>
+#include <nexio/http/server.hpp>
 
-using namespace vexio;
+using namespace nexio;
 
 int main() {
     auto exp = http::Server::server()
@@ -24,8 +24,8 @@ int main() {
 }
 ```
 
-- 服务端入口：`<vexio/http/server.hpp>`（已包含请求、响应、SSE、路由与发送组件）
-- 独立使用头：`<vexio/http/request.hpp>`、`<vexio/http/response.hpp>`、`<vexio/http/sse.hpp>`
+- 服务端入口：`<nexio/http/server.hpp>`（已包含请求、响应、SSE、路由与发送组件）
+- 独立使用头：`<nexio/http/request.hpp>`、`<nexio/http/response.hpp>`、`<nexio/http/sse.hpp>`
 
 ## 组件总览
 
@@ -120,15 +120,15 @@ int main() {
 ### 完整示例：AI 流式输出与断连取消
 
 ```cpp
-#include <vexio/async/sleep.hpp>
-#include <vexio/async/when_any.hpp>
-#include <vexio/http/server.hpp>
+#include <nexio/async/sleep.hpp>
+#include <nexio/async/when_any.hpp>
+#include <nexio/http/server.hpp>
 #include <chrono>
 #include <string>
 #include <string_view>
 #include <utility>
 
-using namespace vexio;
+using namespace nexio;
 using namespace std::chrono_literals;
 
 void register_chat_route() {

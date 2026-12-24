@@ -1,4 +1,4 @@
-#include "vexio/http/radix_tree.hpp"
+#include "nexio/http/radix_tree.hpp"
 #include <algorithm>
 #include <array>
 #include <memory>
@@ -6,8 +6,8 @@
 #include <string_view>
 
 namespace {
-using vexio::util::FieldMap;
-using Tree = vexio::http::detail::RadixTree<int>;
+using nexio::util::FieldMap;
+using Tree = nexio::http::detail::RadixTree<int>;
 
 void check(bool ok, const char *message) {
     if (!ok) {
@@ -118,7 +118,7 @@ void test_reuse_params() {
 }
 
 void test_move_only() {
-    vexio::http::detail::RadixTree<std::unique_ptr<int>> tree;
+    nexio::http::detail::RadixTree<std::unique_ptr<int>> tree;
     check(tree.insert("/long/static/path", std::make_unique<int>(42)),
           "move-only route insert failed");
     FieldMap params;

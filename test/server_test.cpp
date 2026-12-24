@@ -1,6 +1,6 @@
-#include "vexio/async/when_any.hpp"
-#include "vexio/net/server.hpp"
-#include "vexio/util/expected.hpp"
+#include "nexio/async/when_any.hpp"
+#include "nexio/net/server.hpp"
+#include "nexio/util/expected.hpp"
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -21,14 +21,14 @@
 #include <unistd.h>
 
 namespace {
-using vexio::async::Loop;
-using vexio::async::Task;
-using vexio::net::Server;
-using vexio::net::Stream;
-using vexio::tcp::Address;
-using vexio::tcp::Socket;
-using vexio::util::Expected;
-using vexio::util::UniqueFd;
+using nexio::async::Loop;
+using nexio::async::Task;
+using nexio::net::Server;
+using nexio::net::Stream;
+using nexio::tcp::Address;
+using nexio::tcp::Socket;
+using nexio::util::Expected;
+using nexio::util::UniqueFd;
 using namespace std::chrono_literals;
 
 thread_local int accept_error = 0;
@@ -82,7 +82,7 @@ struct Listener {
     void start(Task<Expected<>> listener) {
         done = std::stop_source{};
         auto &loop = Loop::current();
-        require(vexio::async::spawn(std::move(listener), done.get_token()));
+        require(nexio::async::spawn(std::move(listener), done.get_token()));
         require(loop.run_once());
     }
 
@@ -125,7 +125,7 @@ struct TestServer : Server {
         ++handled;
         if (std::exchange(throw_once, false)) {
             while (accepted_count < hold_until) {
-                co_awaits vexio::async::sleep_for(1ms);
+                co_awaits nexio::async::sleep_for(1ms);
             }
             throw std::runtime_error("test handler exception");
         }
@@ -139,14 +139,14 @@ void test_configuration() {
     const auto invalid_loop =
         server.listen(0).loop(0).listen("bad", 80).start();
     check(!invalid_loop &&
-              invalid_loop.error() == vexio::util::make_error_code(
-                                          vexio::util::Error::InvalidOperation),
+              invalid_loop.error() == nexio::util::make_error_code(
+                                          nexio::util::Error::InvalidOperation),
           "invalid address overwrote an earlier configuration error");
     TestServer invalid;
     const auto invalid_ip = invalid.listen("127.0.0.256", 80).listen(0).start();
     check(!invalid_ip &&
-              invalid_ip.error() == vexio::util::make_error_code(
-                                        vexio::util::Error::InvalidAddress),
+              invalid_ip.error() == nexio::util::make_error_code(
+                                        nexio::util::Error::InvalidAddress),
           "invalid address did not reach start");
     Listener occupied;
     TestServer conflict;
@@ -161,8 +161,8 @@ void test_loop_failure() {
     fail_epoll = true;
     auto result = server.loop(3).listen(0).start();
     check(!result &&
-              result.error() == vexio::util::make_error_code(
-                                    vexio::util::Error::ResourceExhausted),
+              result.error() == nexio::util::make_error_code(
+                                    nexio::util::Error::ResourceExhausted),
           "worker epoll failure did not reach start");
 }
 
@@ -176,10 +176,10 @@ void test_prepare_retry() {
     std::jthread worker([] {
         auto &loop = Loop::current();
         bool started = false;
-        require(vexio::async::spawn(mark_started(started)));
+        require(nexio::async::spawn(mark_started(started)));
         fail_epoll = true;
         const auto first = loop.run_once();
-        check(!first && first.error() == vexio::util::from_errno(EMFILE) &&
+        check(!first && first.error() == nexio::util::from_errno(EMFILE) &&
                   !started && !loop.is_running(),
               "initialization failure lost the error or consumed the task");
         require(loop.run_once());
@@ -189,7 +189,7 @@ void test_prepare_retry() {
 
 Task<> check_reentry(Loop &loop) {
     const auto error =
-        vexio::util::make_error_code(vexio::util::Error::InvalidOperation);
+        nexio::util::make_error_code(nexio::util::Error::InvalidOperation);
     const auto once = loop.run_once();
     const auto run = loop.run();
     const auto idle = loop.run_until_idle();
@@ -201,7 +201,7 @@ Task<> check_reentry(Loop &loop) {
 
 void test_loop_reentry() {
     auto &loop = Loop::current();
-    require(vexio::async::spawn(check_reentry(loop)));
+    require(nexio::async::spawn(check_reentry(loop)));
     require(loop.run_until_idle());
     check(loop.empty() && !loop.is_running(), "loop did not finish normally");
 }
@@ -209,12 +209,12 @@ void test_loop_reentry() {
 void test_busy_loop() {
     auto &loop = Loop::current();
     bool started = false;
-    require(vexio::async::spawn(mark_started(started)));
+    require(nexio::async::spawn(mark_started(started)));
     TestServer server;
     auto result = server.listen(0).start();
     check(!result &&
-              result.error() == vexio::util::make_error_code(
-                                    vexio::util::Error::InvalidOperation),
+              result.error() == nexio::util::make_error_code(
+                                    nexio::util::Error::InvalidOperation),
           "server took over a loop with pending tasks");
     check(!started, "server ran an unrelated task");
     require(loop.run_until_idle());
@@ -229,7 +229,7 @@ void test_poll_failure() {
               last_poll_timeout == -1 && !loop.is_running(),
           "empty resident loop did not block in epoll_wait");
     bool started = false;
-    require(vexio::async::spawn(mark_started(started)));
+    require(nexio::async::spawn(mark_started(started)));
     polls_before_failure = 0;
     auto once = loop.run_once();
     check(!once && once.error() == std::errc::io_error && !loop.is_running(),
@@ -265,15 +265,15 @@ void test_server_poll_failure() {
 }
 
 void test_wait_id_exhaustion() {
-    using vexio::async::detail::WaitId;
+    using nexio::async::detail::WaitId;
     auto next = static_cast<WaitId>(UINT64_MAX);
-    check(require(vexio::async::detail::allocate_wait_id(next)) ==
+    check(require(nexio::async::detail::allocate_wait_id(next)) ==
               static_cast<WaitId>(UINT64_MAX),
           "last wait ID was not usable");
-    auto result = vexio::async::detail::allocate_wait_id(next);
+    auto result = nexio::async::detail::allocate_wait_id(next);
     check(!result &&
-              result.error() == vexio::util::make_error_code(
-                                    vexio::util::Error::ResourceExhausted) &&
+              result.error() == nexio::util::make_error_code(
+                                    nexio::util::Error::ResourceExhausted) &&
               next == WaitId::null,
           "wait ID exhaustion was not reported");
 }
@@ -321,7 +321,7 @@ struct MultiServer : Server {
 
     Task<Expected<>> exchange(int fd) {
         while (poll_trace->count() < count) {
-            co_awaits vexio::async::sleep_for(1ms);
+            co_awaits nexio::async::sleep_for(1ms);
         }
         for (int batch = 0; batch < count; ++batch) {
             std::array<UniqueFd, batch_size> clients;
@@ -329,13 +329,13 @@ struct MultiServer : Server {
                 clients[i] = connect_to(fd);
                 const auto token =
                     static_cast<unsigned char>(batch * batch_size + i);
-                check(require(co_await vexio::async::write(
+                check(require(co_await nexio::async::write(
                           clients[i], &token, 1)) == 1,
                       "short token write");
             }
             for (int i = 0; i < batch_size; ++i) {
                 unsigned char byte{};
-                auto n = co_await vexio::async::read(clients[i], &byte, 1);
+                auto n = co_await nexio::async::read(clients[i], &byte, 1);
                 check(require(n) == 1 && byte == batch * batch_size + i,
                       "bad reply");
                 ++replies;
@@ -345,7 +345,7 @@ struct MultiServer : Server {
     }
 
     Task<Expected<>> listen_and_exchange(int fd) {
-        auto result = co_await vexio::async::when_any(
+        auto result = co_await nexio::async::when_any(
             this->Server::server_loop(fd), exchange(fd));
         check(require(result).index() == 1, "accept exited before client");
         co_return Expected<>{};

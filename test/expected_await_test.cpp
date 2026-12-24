@@ -1,6 +1,6 @@
-#include "vexio/async/sleep.hpp"
-#include "vexio/util/expected.hpp"
-#include "vexio/vexio.hpp"
+#include "nexio/async/sleep.hpp"
+#include "nexio/nexio.hpp"
+#include "nexio/util/expected.hpp"
 #include <chrono>
 #include <concepts>
 #include <coroutine>
@@ -17,7 +17,7 @@
 using namespace std::chrono_literals;
 
 namespace {
-using vexio::async::Task;
+using nexio::async::Task;
 
 struct ThrowingMove {
     ThrowingMove() = default;
@@ -35,17 +35,17 @@ template <typename T>
 concept ValidTask = requires { typename Task<T>; };
 
 template <typename T>
-concept ValidBranch = requires { vexio::async::when_any(ReadyValue<T>{}); };
+concept ValidBranch = requires { nexio::async::when_any(ReadyValue<T>{}); };
 
 static_assert(ValidTask<void>);
-static_assert(ValidTask<vexio::util::Expected<>>);
+static_assert(ValidTask<nexio::util::Expected<>>);
 static_assert(ValidTask<std::unique_ptr<int>>);
-static_assert(ValidTask<vexio::util::Expected<std::unique_ptr<int>>>);
+static_assert(ValidTask<nexio::util::Expected<std::unique_ptr<int>>>);
 static_assert(!ValidTask<ThrowingMove>);
-static_assert(!ValidTask<vexio::util::Expected<ThrowingMove>>);
+static_assert(!ValidTask<nexio::util::Expected<ThrowingMove>>);
 static_assert(ValidBranch<std::unique_ptr<int>>);
 static_assert(!ValidBranch<ThrowingMove>);
-static_assert(!ValidBranch<vexio::util::Expected<ThrowingMove>>);
+static_assert(!ValidBranch<nexio::util::Expected<ThrowingMove>>);
 
 static_assert(!std::is_copy_constructible_v<Task<>>);
 static_assert(!std::is_copy_constructible_v<Task<int>>);
@@ -55,13 +55,13 @@ static_assert(!std::is_copy_assignable_v<Task<int>>);
 static_assert(std::movable<Task<>>);
 static_assert(std::movable<Task<int>>);
 
-static_assert(std::same_as<vexio::async::Task<int>::result_type,
-                           vexio::util::Expected<int>>);
+static_assert(std::same_as<nexio::async::Task<int>::result_type,
+                           nexio::util::Expected<int>>);
 static_assert(
-    std::same_as<vexio::async::Task<>::result_type, vexio::util::Expected<>>);
+    std::same_as<nexio::async::Task<>::result_type, nexio::util::Expected<>>);
 static_assert(
-    std::same_as<vexio::async::Task<vexio::util::Expected<int>>::result_type,
-                 vexio::util::Expected<int>>);
+    std::same_as<nexio::async::Task<nexio::util::Expected<int>>::result_type,
+                 nexio::util::Expected<int>>);
 
 void check(bool condition, const char *message) {
     if (!condition) {
@@ -82,50 +82,50 @@ struct BranchState {
     bool destroyed{false};
 };
 
-vexio::async::Task<vexio::util::Expected<>> await_ready_values(bool &finished) {
-    vexio::util::Expected<int> value{7};
+nexio::async::Task<nexio::util::Expected<>> await_ready_values(bool &finished) {
+    nexio::util::Expected<int> value{7};
     auto &reference = co_await value;
     reference = 9;
     const auto &const_reference = co_await std::as_const(value);
     check(&reference == &const_reference && const_reference == 9,
           "co_await did not preserve the Expected lvalue");
-    co_await vexio::util::Expected<>{};
+    co_await nexio::util::Expected<>{};
     finished = true;
-    co_return vexio::util::Expected<>{};
+    co_return nexio::util::Expected<>{};
 }
 
-vexio::async::Task<std::unique_ptr<int>> make_value() {
+nexio::async::Task<std::unique_ptr<int>> make_value() {
     co_return std::make_unique<int>(42);
 }
 
-vexio::async::Task<int> await_child_value() {
+nexio::async::Task<int> await_child_value() {
     auto value = co_awaits make_value();
     co_return *value;
 }
 
-vexio::async::Task<int> fail(BranchState &state, std::error_code error) {
+nexio::async::Task<int> fail(BranchState &state, std::error_code error) {
     const FrameGuard guard{state.destroyed};
-    co_await vexio::util::Expected<>{vexio::util::Unexpected{error}};
+    co_await nexio::util::Expected<>{nexio::util::Unexpected{error}};
     state.continued = true;
     co_return 0;
 }
 
-vexio::async::Task<int> return_failure(std::error_code error) {
-    co_return vexio::util::Unexpected{error};
+nexio::async::Task<int> return_failure(std::error_code error) {
+    co_return nexio::util::Unexpected{error};
 }
 
-vexio::async::Task<> throw_in_task(bool &destroyed) {
+nexio::async::Task<> throw_in_task(bool &destroyed) {
     const FrameGuard guard{destroyed};
     throw std::runtime_error("task exception");
     co_return;
 }
 
-vexio::async::Task<int> forward_exception(bool &destroyed) {
+nexio::async::Task<int> forward_exception(bool &destroyed) {
     co_awaits throw_in_task(destroyed);
     co_return 0;
 }
 
-vexio::async::Task<> check_child_exception() {
+nexio::async::Task<> check_child_exception() {
     bool destroyed = false;
     try {
         (void)co_await forward_exception(destroyed);
@@ -143,9 +143,9 @@ void test_detached_exception() {
     const auto child = ::fork();
     check(child >= 0, "fork failed");
     if (child == 0) {
-        auto &loop = vexio::async::Loop::current();
+        auto &loop = nexio::async::Loop::current();
         bool destroyed = false;
-        if (!vexio::async::spawn(throw_in_task(destroyed))) {
+        if (!nexio::async::spawn(throw_in_task(destroyed))) {
             ::_exit(1);
         }
         std::set_terminate([] { ::_exit(86); });
@@ -162,12 +162,12 @@ void test_detached_exception() {
           "detached exception did not invoke std::terminate");
 }
 
-void test_detached_errors(vexio::async::Loop &loop) {
+void test_detached_errors(nexio::async::Loop &loop) {
     bool continued = false;
     auto error = std::make_error_code(std::errc::permission_denied);
-    check(vexio::async::spawn(return_failure(error)).has_value(),
+    check(nexio::async::spawn(return_failure(error)).has_value(),
           "fallible task submission failed");
-    check(vexio::async::spawn(await_ready_values(continued)).has_value(),
+    check(nexio::async::spawn(await_ready_values(continued)).has_value(),
           "second submission failed");
     auto result = loop.run_until_idle();
     check(!result && result.error() == error && !loop.is_running() &&
@@ -177,22 +177,22 @@ void test_detached_errors(vexio::async::Loop &loop) {
           "failed task lost the rest of the ready queue");
 }
 
-vexio::async::Task<> forward_failure(BranchState &parent,
-                                     vexio::async::Task<int> child) {
+nexio::async::Task<> forward_failure(BranchState &parent,
+                                     nexio::async::Task<int> child) {
     const FrameGuard guard{parent.destroyed};
     (void)co_await co_await std::move(child);
     parent.continued = true;
 }
 
-vexio::async::Task<vexio::util::Expected<>>
+nexio::async::Task<nexio::util::Expected<>>
 wait_indefinitely(BranchState &state) {
     const FrameGuard guard{state.destroyed};
-    co_await co_await vexio::async::sleep_for(1h);
+    co_await co_await nexio::async::sleep_for(1h);
     state.continued = true;
-    co_return vexio::util::Expected<>{};
+    co_return nexio::util::Expected<>{};
 }
 
-vexio::async::Task<> test_short_circuit() {
+nexio::async::Task<> test_short_circuit() {
     const auto value = co_await await_child_value();
     check(value && *value == 42, "double co_await lost a move-only result");
 
@@ -216,7 +216,7 @@ vexio::async::Task<> test_short_circuit() {
 
     BranchState winner;
     BranchState loser;
-    const auto race = co_await vexio::async::when_any(wait_indefinitely(loser),
+    const auto race = co_await nexio::async::when_any(wait_indefinitely(loser),
                                                       fail(winner, error));
     check(!race && race.error() == error && !winner.continued,
           "when_any did not collect the short-circuited winner's error");
@@ -227,16 +227,16 @@ vexio::async::Task<> test_short_circuit() {
 
 int main() {
     test_detached_exception();
-    auto &loop = vexio::async::Loop::current();
+    auto &loop = nexio::async::Loop::current();
     bool finished = false;
-    check(vexio::async::spawn(await_ready_values(finished)).has_value(),
+    check(nexio::async::spawn(await_ready_values(finished)).has_value(),
           "spawn failed");
     check(loop.run_once().has_value(), "Loop::run_once failed");
     check(finished, "awaiting a successful Expected suspended the task");
     test_detached_errors(loop);
-    check(vexio::async::spawn(check_child_exception()).has_value(),
+    check(nexio::async::spawn(check_child_exception()).has_value(),
           "spawn failed");
-    check(vexio::async::spawn(test_short_circuit()).has_value(),
+    check(nexio::async::spawn(test_short_circuit()).has_value(),
           "spawn failed");
     check(loop.run_until_idle().has_value(), "Loop::run_until_idle failed");
 }

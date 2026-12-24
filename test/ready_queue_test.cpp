@@ -1,10 +1,10 @@
 #include "ready_queue_test.hpp"
-#include "vexio/async/local_queue.hpp"
-#include "vexio/async/task_list.hpp"
-#include "vexio/async/worker_registry.hpp"
-#include "vexio/util/concurrent_batch_queue.hpp"
-#include "vexio/util/intrusive_queue.hpp"
-#include "vexio/util/work_stealing_queue.hpp"
+#include "nexio/async/local_queue.hpp"
+#include "nexio/async/task_list.hpp"
+#include "nexio/async/worker_registry.hpp"
+#include "nexio/util/concurrent_batch_queue.hpp"
+#include "nexio/util/intrusive_queue.hpp"
+#include "nexio/util/work_stealing_queue.hpp"
 #include <array>
 #include <atomic>
 #include <barrier>
@@ -20,12 +20,12 @@ void test_queue_templates() {
         Node *next{};
         Node *other{};
     };
-    using Batch = vexio::util::IntrusiveQueue<Node, &Node::next>;
-    using Shared = vexio::util::ConcurrentBatchQueue<Batch>;
-    using Ring = vexio::util::WorkStealingQueue<Shared, 4>;
+    using Batch = nexio::util::IntrusiveQueue<Node, &Node::next>;
+    using Shared = nexio::util::ConcurrentBatchQueue<Batch>;
+    using Ring = nexio::util::WorkStealingQueue<Shared, 4>;
 
     std::array<Node, 5> nodes{};
-    vexio::util::IntrusiveQueue<Node, &Node::other> independent;
+    nexio::util::IntrusiveQueue<Node, &Node::other> independent;
     Shared shared;
     Ring source, destination;
     for (auto &node : nodes) {
