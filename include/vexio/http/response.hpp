@@ -1,15 +1,21 @@
 #pragma once
 
+#include "vexio/async/task.hpp"
+#include "vexio/http/sse.hpp"
+#include "vexio/util/expected.hpp"
 #include "vexio/util/field_map.hpp"
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace vexio::http {
 namespace detail {
-enum class ResponseType : uint8_t { Body, File };
+enum class ResponseType : uint8_t { Body, File, Stream };
 
 inline std::string_view code2msg(int code) noexcept {
     switch (code) {
@@ -87,6 +93,9 @@ guess_mime_type(const std::filesystem::path &filepath) noexcept {
 
 class Response {
   public:
+    using StreamHandler =
+        std::move_only_function<async::Task<util::Expected<>>(SseWriter &)>;
+
     Response() = default;
     Response(Response &&) noexcept = default;
     Response &operator=(Response &&) noexcept = default;
@@ -99,7 +108,7 @@ class Response {
         return std::forward<Self>(self);
     }
 
-    // avoid assigning value to content-length or transfer-encoding
+    // 勿手动设置 content-length 或 transfer-encoding。
     template <typename Self>
     decltype(auto) with_header(this Self &&self,
                                std::string_view key,
@@ -123,6 +132,8 @@ class Response {
     decltype(auto) with_file(this Self &&self,
                              const std::filesystem::path &filepath) {
         self.type = detail::ResponseType::File;
+        self.body.clear();
+        self.stream_handler = nullptr;
         self.filepath = filepath;
         return std::forward<Self>(self).content_type(
             detail::guess_mime_type(filepath));
@@ -131,8 +142,35 @@ class Response {
     template <typename Self>
     decltype(auto) with_body(this Self &&self, std::string_view entity) {
         self.type = detail::ResponseType::Body;
+        self.filepath.clear();
+        self.stream_handler = nullptr;
         self.body.assign(entity);
         return std::forward<Self>(self);
+    }
+
+    template <typename Self, typename Handler>
+        requires std::is_invocable_r_v<async::Task<util::Expected<>>,
+                                       Handler,
+                                       SseWriter &>
+    decltype(auto) with_stream(this Self &&self, Handler &&handler) {
+        self.type = detail::ResponseType::Stream;
+        self.body.clear();
+        self.filepath.clear();
+        self.stream_handler = std::forward<Handler>(handler);
+        return std::forward<Self>(self);
+    }
+
+    template <typename Self, typename Handler>
+        requires std::is_invocable_r_v<async::Task<util::Expected<>>,
+                                       Handler,
+                                       SseWriter &>
+    decltype(auto) with_sse(this Self &&self, Handler &&handler) {
+        return std::forward<Self>(self)
+            .with_status(200)
+            .content_type("text/event-stream; charset=utf-8")
+            .with_header("cache-control", "no-cache")
+            .with_header("x-accel-buffering", "no")
+            .with_stream(std::forward<Handler>(handler));
     }
 
     std::string to_formatted_string() const {
@@ -162,8 +200,11 @@ class Response {
             result += "\r\n";
         }
 
-        // RFC 9110 §8.6
-        if (status_code >= 200 && status_code != 204 && status_code != 304) {
+        // RFC 9110 §8.6 / RFC 9112 §6.3
+        if (type == detail::ResponseType::Stream) {
+            result += "transfer-encoding: chunked\r\n";
+        } else if (status_code >= 200 && status_code != 204 &&
+                   status_code != 304) {
             result += "content-length: ";
             result += std::to_string(content_length);
             result += "\r\n";
@@ -177,16 +218,17 @@ class Response {
         type = detail::ResponseType::Body;
         body.clear();
         filepath.clear();
+        stream_handler = nullptr;
 
         status_code = 404;
         status_msg_ = detail::code2msg(404);
-        // version_ = "HTTP/1.1";
         header_params_.clear();
     }
 
     detail::ResponseType type{detail::ResponseType::Body};
     std::string body;
     std::filesystem::path filepath;
+    StreamHandler stream_handler;
 
   private:
     int status_code{404};

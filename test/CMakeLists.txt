@@ -43,6 +43,9 @@ target_link_libraries(http_request_test PRIVATE vexio::vexio)
 add_executable(http_server_test http_server_test.cpp)
 target_link_libraries(http_server_test PRIVATE vexio::vexio)
 
+add_executable(sse_test sse_test.cpp)
+target_link_libraries(sse_test PRIVATE vexio::vexio)
+
 add_executable(radix_tree_test radix_tree_test.cpp)
 target_link_libraries(radix_tree_test PRIVATE vexio::vexio)
 

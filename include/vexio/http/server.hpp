@@ -74,7 +74,7 @@ class Server : public net::Server {
                 auto raced = co_await async::when_any(
                     stream.read(), async::sleep_for(timeout_));
                 if (!raced) {
-                    co_return std::unexpected{raced.error()};
+                    co_return util::Unexpected{raced.error()};
                 }
                 if (raced->index() == 1) {
                     idle_timeout = true;
@@ -108,9 +108,10 @@ class Server : public net::Server {
 
             while (stream.read_buf.readable_bytes() > 0) {
                 if (!parser.parse(stream.read_buf)) {
-                    co_await stream.write(
-                        "HTTP/1.1 400 Bad Request\r\nConnection:close\r\n\r\n");
-
+                    co_await stream.write(Response{}
+                                              .with_status(400)
+                                              .keep_alive(false)
+                                              .to_formatted_string());
                     co_return {};
                 }
 
@@ -118,13 +119,9 @@ class Server : public net::Server {
                     auto &req = parser.req;
                     auto res_exp = co_await router_.dispatch(req);
 
-                    // TODO
                     if (!res_exp) {
                         const std::error_code &ec = res_exp.error();
                         util::LOG_ERROR("{}, {}", ec.value(), ec.message());
-                        // co_await s.write(
-                        // 	"HTTP/1.1 500 Internal Server Error\r\nConnection: "
-                        // 	"close\r\n\r\n");
                         co_await stream.write(Response{}
                                                   .with_status(500)
                                                   .keep_alive(false)
@@ -136,9 +133,10 @@ class Server : public net::Server {
 
                     res.keep_alive(req.keep_alive);
 
-                    co_awaits detail::Sender::send(stream, res);
+                    const bool keep_alive =
+                        co_awaits detail::Sender::send(stream, res);
 
-                    if (!req.keep_alive) {
+                    if (!req.keep_alive || !keep_alive) {
                         co_return {};
                     }
 
