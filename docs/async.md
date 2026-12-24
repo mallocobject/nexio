@@ -279,4 +279,5 @@ async::Task<util::Expected<int>> fetch_with_deadline() {
 
 ## 相关文档
 
+- [http.md](./http.md)：HTTP 层服务端、路由、响应与 SSE 流式推送说明。
 - [benchmark.md](./benchmark.md)：固定响应压测说明。
