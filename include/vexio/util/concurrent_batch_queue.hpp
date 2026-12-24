@@ -8,6 +8,21 @@
 namespace vexio::util {
 // Batch 提供无异常的节点操作及整批拼接，size 仅提供并发快照。
 template <typename Batch>
+    requires requires { typename Batch::value_type; } &&
+             requires(Batch &b,
+                      const Batch &cb,
+                      Batch &out,
+                      std::size_t limit,
+                      typename Batch::value_type &v) {
+                 { cb.empty() } noexcept -> std::same_as<bool>;
+                 { cb.size() } noexcept -> std::convertible_to<std::size_t>;
+                 { b.push_back(v) } noexcept;
+                 { b.append(b) } noexcept;
+                 {
+                     b.pop_front()
+                 } noexcept -> std::same_as<typename Batch::value_type *>;
+                 { b.take_half(out, limit) } noexcept;
+             }
 class ConcurrentBatchQueue : noncopyable {
   public:
     using batch_type = Batch;
