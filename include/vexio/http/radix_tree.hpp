@@ -3,7 +3,6 @@
 #include "vexio/util/field_map.hpp"
 #include <algorithm>
 #include <cstddef>
-#include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
@@ -16,99 +15,12 @@ namespace vexio::http::detail {
 template <typename T>
 class RadixTree {
   public:
-    inline static constexpr size_t kMaxPathLen = 1024; // Parser::kMaxUrlPathLen
-
     RadixTree() : root_(std::make_unique<Node>()) {
     }
 
     RadixTree(RadixTree &&) noexcept = default;
     RadixTree &operator=(RadixTree &&) noexcept = default;
     ~RadixTree() = default;
-
-    /// 跳过空路径段，不分配临时容器。
-    /// visit 返回 false 表示提前停下。
-    template <typename Visit>
-    static void for_each_segment(std::string_view path, Visit &&visit) {
-        size_t start = 0;
-        while (start < path.size()) {
-            size_t end = path.find('/', start);
-            if (end == std::string_view::npos) {
-                end = path.size();
-            }
-            if (end > start && !visit(path.substr(start, end - start))) {
-                return;
-            }
-            start = end + 1;
-        }
-    }
-
-    /// 就地归一化：折叠 "."、".." 和重复的 '/'。
-    static void normalize_in_place(std::string &path) {
-        // 超过上限、或含内嵌 NUL 的路径一律折算成根
-        if (path.size() > kMaxPathLen || path.find('\0') != std::string::npos) {
-            path.assign("/");
-            return;
-        }
-
-        if (path.empty()) {
-            path = "/";
-            return;
-        }
-        if (path[0] != '/') {
-            path.insert(0, 1, '/');
-        }
-
-        constexpr size_t npos = std::string::npos;
-        const size_t n = path.size();
-        size_t r = 0; // 读指针
-        size_t w = 0; // 写指针
-
-        while (r < n) {
-            while (r < n && path[r] == '/') {
-                ++r;
-            }
-            if (r == n) {
-                break;
-            }
-
-            size_t end = path.find('/', r);
-            if (end == npos) {
-                end = n;
-            }
-            const std::string_view seg{path.data() + r, end - r};
-
-            if (seg == ".") {
-                // 丢掉
-            } else if (seg == "..") {
-                while (w > 0 && path[w - 1] != '/') {
-                    --w; // 退到本段段首
-                }
-                if (w > 0) {
-                    --w; // 连那个 '/' 一起删掉
-                }
-            } else {
-                path[w++] = '/';
-                if (w != r) {
-                    std::memmove(path.data() + w, path.data() + r, seg.size());
-                }
-                w += seg.size();
-            }
-
-            r = end;
-        }
-
-        if (w == 0) {
-            path.assign("/");
-            return;
-        }
-        path.resize(w);
-    }
-
-    [[nodiscard]] static std::string normalize_path(std::string_view path) {
-        std::string out{path};
-        normalize_in_place(out);
-        return out;
-    }
 
     /// 同一路由重复注册时覆盖旧值。同一位置的参数名必须一致。
     template <typename V>
@@ -199,6 +111,22 @@ class RadixTree {
     }
 
   private:
+    /// 跳过空路径段，不分配临时容器；visit 返回 false 表示提前停下。
+    template <typename Visit>
+    static void for_each_segment(std::string_view path, Visit &&visit) {
+        size_t start = 0;
+        while (start < path.size()) {
+            size_t end = path.find('/', start);
+            if (end == std::string_view::npos) {
+                end = path.size();
+            }
+            if (end > start && !visit(path.substr(start, end - start))) {
+                return;
+            }
+            start = end + 1;
+        }
+    }
+
     struct Node {
         using Ptr = std::unique_ptr<Node>;
         using Branches = std::unordered_map<char, Ptr>;

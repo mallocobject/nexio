@@ -2,7 +2,7 @@
 
 #include "vexio/http/request.hpp"
 #include "vexio/tcp/buffer.hpp"
-#include "vexio/util/logger.hpp"
+#include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <cstddef>
@@ -35,19 +35,13 @@ class Parser {
         ExpectLfAfterHeader,
         ExpectDoubleLf,
         Body,
-        Complete,
-        Error
+        Complete
     };
 
     Parser() = default;
     Parser(Parser &&) noexcept = default;
     Parser &operator=(Parser &&) noexcept = default;
     ~Parser() = default;
-
-    size_t body_remaining() const noexcept {
-        VEXIO_ASSERT(state == State::Body, "parser is not in body state");
-        return body_remaining_;
-    }
 
     bool completed() const noexcept {
         return state == State::Complete;
@@ -313,7 +307,6 @@ class Parser {
                 break;
             }
             case Complete:
-            case Error:
                 return i;
             }
         }

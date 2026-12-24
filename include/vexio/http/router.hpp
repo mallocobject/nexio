@@ -5,6 +5,8 @@
 #include "vexio/http/request.hpp"
 #include "vexio/http/response.hpp"
 #include "vexio/util/expected.hpp"
+#include <cstddef>
+#include <cstring>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -13,6 +15,83 @@
 #include <utility>
 
 namespace vexio::http::detail {
+// 就地归一化请求路径：折叠重复 '/'、'.' 与 '..'，去除非根路径尾随 '/'。
+inline void normalize_url_path(std::string &path) {
+    if (path.empty()) {
+        path = "/";
+        return;
+    }
+
+    auto is_normalized = [](std::string_view p) noexcept {
+        if (p == "/") {
+            return true;
+        }
+        if (p.front() != '/' || p.back() == '/') {
+            return false;
+        }
+        std::size_t pos = 1;
+        while (pos < p.size()) {
+            const auto slash = p.find('/', pos);
+            const auto end =
+                (slash == std::string_view::npos) ? p.size() : slash;
+            const auto seg = p.substr(pos, end - pos);
+            if (seg.empty() || seg == "." || seg == "..") {
+                return false;
+            }
+            pos = end + 1;
+        }
+        return true;
+    };
+    if (is_normalized(path)) {
+        return;
+    }
+
+    if (path.front() != '/') {
+        path.insert(path.begin(), '/');
+    }
+
+    const std::size_t len = path.size();
+    std::size_t r = 0;
+    std::size_t w = 0;
+
+    while (r < len) {
+        while (r < len && path[r] == '/') {
+            ++r;
+        }
+        if (r == len) {
+            break;
+        }
+        auto end = path.find('/', r);
+        if (end == std::string::npos) {
+            end = len;
+        }
+        const std::string_view seg{path.data() + r, end - r};
+        if (seg == ".") {
+            // 忽略当前目录段。
+        } else if (seg == "..") {
+            while (w > 0 && path[w - 1] != '/') {
+                --w;
+            }
+            if (w > 0) {
+                --w;
+            }
+        } else {
+            path[w++] = '/';
+            if (w != r) {
+                std::memmove(path.data() + w, path.data() + r, seg.size());
+            }
+            w += seg.size();
+        }
+        r = end;
+    }
+
+    if (w == 0) {
+        path.assign("/");
+    } else {
+        path.resize(w);
+    }
+}
+
 class Router {
     using HttpHandler =
         std::function<async::Task<util::Expected<Response>>(const Request &)>;
@@ -35,6 +114,7 @@ class Router {
     }
 
     auto dispatch(Request &req) const -> async::Task<util::Expected<Response>> {
+        normalize_url_path(req.url_path);
         if (auto route = routes_.find(req.method); route != routes_.end()) {
             if (auto *handler =
                     route->second.search(req.url_path, req.path_params)) {

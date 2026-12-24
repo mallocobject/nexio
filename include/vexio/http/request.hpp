@@ -2,7 +2,6 @@
 
 #include "vexio/util/field_map.hpp"
 #include <algorithm>
-#include <cstddef>
 #include <optional>
 #include <ranges>
 #include <string>
@@ -73,7 +72,6 @@ class Request {
         path_params.clear();
         body.clear();
         keep_alive = false;
-        ctx_len = 0;
     }
 
     std::string method;
@@ -86,6 +84,5 @@ class Request {
 
     std::string body;
     bool keep_alive{false};
-    size_t ctx_len;
 };
 } // namespace vexio::http

@@ -1,3 +1,4 @@
+#include "vexio/async/loop.hpp"
 #include "vexio/http/server.hpp"
 #include <cstdio>
 #include <functional>
@@ -96,9 +97,80 @@ void test_bad_address_error() {
     expect_error(Server::server().listen("bad", 80).post("/", Handler{}),
                  Error::InvalidAddress);
 }
+
+void test_router_path_normalization() {
+    using vexio::http::detail::Router;
+    Router router;
+    check(router.add("GET",
+                     "/",
+                     [](const Request &req) -> Reply {
+                         co_return Response{}.with_status(200).with_body(
+                             "root:" + req.url_path);
+                     }) &&
+              router.add("GET",
+                         "/admin",
+                         [](const Request &req) -> Reply {
+                             co_return Response{}.with_status(200).with_body(
+                                 "admin:" + req.url_path);
+                         }) &&
+              router.add("GET",
+                         "/public/*",
+                         [](const Request &req) -> Reply {
+                             co_return Response{}.with_status(200).with_body(
+                                 "public:" + req.url_path);
+                         }) &&
+              router.add("GET",
+                         "/files/:name",
+                         [](const Request &req) -> Reply {
+                             const auto name = req.path("name").value_or("");
+                             co_return Response{}.with_status(200).with_body(
+                                 std::string{name} + "|" + req.url_path);
+                         }),
+          "router setup failed");
+
+    auto run_dispatch = [&](std::string raw_path) {
+        Request req;
+        req.method = "GET";
+        req.url_path = std::move(raw_path);
+        vexio::util::Expected<Response> out;
+        auto task = [&]() -> vexio::async::Task<> {
+            out = co_await router.dispatch(req);
+        };
+        auto spawned = vexio::async::spawn(task());
+        check(static_cast<bool>(spawned), "spawn failed");
+        auto ran = vexio::async::Loop::current().run_until_idle();
+        check(static_cast<bool>(ran), "loop run failed");
+        check(static_cast<bool>(out), "dispatch returned error");
+        return std::pair{std::move(req.url_path), std::move(out->body)};
+    };
+
+    auto [p1, b1] = run_dispatch("/public/../admin");
+    check(p1 == "/admin" && b1 == "admin:/admin",
+          "traversal bypassed /public/* instead of routing to /admin");
+
+    auto [p2, b2] = run_dispatch("/public/../../etc/passwd");
+    check(p2 == "/etc/passwd" && b2 == "Not Found",
+          "parent traversal escaped root or matched /public/*");
+
+    auto [p3, b3] = run_dispatch("/../../");
+    check(p3 == "/" && b3 == "root:/", "root clamping failed");
+
+    auto [p4, b4] = run_dispatch("/public/./a//b/../c/");
+    check(p4 == "/public/a/c" && b4 == "public:/public/a/c",
+          "dot and slash normalization failed");
+
+    auto [p5, b5] = run_dispatch("/files/..hidden");
+    check(p5 == "/files/..hidden" && b5 == "..hidden|/files/..hidden",
+          "segment starting with dots was corrupted");
+
+    auto [p6, b6] = run_dispatch("/files/.../");
+    check(p6 == "/files/..." && b6 == "...|/files/...",
+          "triple-dot segment was corrupted");
+}
 } // namespace
 
 int main() {
+    test_router_path_normalization();
     run_isolated(test_chaining);
     run_isolated(test_conflict_error);
     run_isolated(test_invalid_wildcard_error);
