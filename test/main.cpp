@@ -1,7 +1,3 @@
-#include <nexio/http/server.hpp>
-
-using namespace nexio;
-
 #include <chrono>
 #include <nexio/async/sleep.hpp>
 #include <nexio/async/when_any.hpp>

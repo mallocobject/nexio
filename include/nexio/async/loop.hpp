@@ -26,15 +26,6 @@ Reactor &current_reactor();
                                           const std::stop_token &stop = {},
                                           InitialTask *entry = nullptr);
 
-class LoopKey {
-    LoopKey() = default;
-
-    friend Scheduler &current_scheduler();
-    friend Reactor &current_reactor();
-    friend util::Expected<>
-    drive_loop(Loop &, RunMode, const std::stop_token &, InitialTask *);
-};
-
 class Loop : util::noncopyable {
   public:
     static Loop &current() {
@@ -75,23 +66,12 @@ class Loop : util::noncopyable {
         return drive(RunMode::Once);
     }
 
-    [[nodiscard]] Scheduler &scheduler(LoopKey) noexcept {
-        return scheduler_;
-    }
-
-    [[nodiscard]] Reactor &reactor(LoopKey) noexcept {
-        return reactor_;
-    }
-
-    [[nodiscard]] util::Expected<>
-    drive_prepared(LoopKey,
-                   RunMode mode,
-                   const std::stop_token &stop = {},
-                   InitialTask *entry = nullptr) {
-        return drive_prepared(mode, stop, entry);
-    }
-
   private:
+    friend Scheduler &current_scheduler();
+    friend Reactor &current_reactor();
+    friend util::Expected<>
+    drive_loop(Loop &, RunMode, const std::stop_token &, InitialTask *);
+
     Loop() = default;
 
     util::Expected<> drive(RunMode mode, const std::stop_token &stop = {}) {
@@ -170,17 +150,17 @@ class Loop : util::noncopyable {
 };
 
 inline Scheduler &current_scheduler() {
-    return Loop::current().scheduler(LoopKey{});
+    return Loop::current().scheduler_;
 }
 
 inline Reactor &current_reactor() {
-    return Loop::current().reactor(LoopKey{});
+    return Loop::current().reactor_;
 }
 
 [[nodiscard]] inline util::Expected<> drive_loop(Loop &loop,
                                                  RunMode mode,
                                                  const std::stop_token &stop,
                                                  InitialTask *entry) {
-    return loop.drive_prepared(LoopKey{}, mode, stop, entry);
+    return loop.drive_prepared(mode, stop, entry);
 }
 } // namespace nexio::async::detail

@@ -6,7 +6,6 @@
 #include "nexio/async/waker.hpp"
 #include "nexio/async/worker_registry.hpp"
 #include "nexio/util/noncopyable.hpp"
-#include <cstddef>
 #include <utility>
 
 namespace nexio::async::detail {
@@ -46,26 +45,6 @@ class [[nodiscard]] ParkGuard : util::noncopyable {
 
 class Coordinator : util::noncopyable {
   public:
-    class WorkerSession : util::noncopyable {
-      public:
-        WorkerSession(Coordinator &coordinator, LocalQueue &local)
-            : registration_(coordinator.workers_, local),
-              idle_(coordinator.idle_) {
-        }
-
-        [[nodiscard]] Idle::WorkerState &idle() noexcept {
-            return idle_;
-        }
-
-        void finish_search() noexcept {
-            idle_.finish_search();
-        }
-
-      private:
-        WorkerRegistry::Registration registration_;
-        Idle::WorkerState idle_;
-    };
-
     static Coordinator &shared() noexcept {
         static Coordinator coordinator;
         return coordinator;
@@ -77,24 +56,12 @@ class Coordinator : util::noncopyable {
         return global_;
     }
 
-    [[nodiscard]] const GlobalQueue &global() const noexcept {
-        return global_;
-    }
-
     [[nodiscard]] WorkerRegistry &workers() noexcept {
-        return workers_;
-    }
-
-    [[nodiscard]] const WorkerRegistry &workers() const noexcept {
         return workers_;
     }
 
     [[nodiscard]] Idle &idle() noexcept {
         return idle_;
-    }
-
-    [[nodiscard]] std::size_t worker_count() const noexcept {
-        return workers_.size();
     }
 
     [[nodiscard]] bool has_peers() const noexcept {
@@ -110,19 +77,20 @@ class Coordinator : util::noncopyable {
         idle_.notify_one();
     }
 
-    [[nodiscard]] TaskPromiseBase *try_steal(WorkerSession &session,
+    [[nodiscard]] TaskPromiseBase *try_steal(Idle::WorkerState &idle,
                                              LocalQueue &dst) noexcept {
         const auto count = workers_.size();
-        if (count <= 1 || !session.idle().try_search(count)) {
+        if (count <= 1 || !idle.try_search(count)) {
             return nullptr;
         }
         return workers_.steal(dst);
     }
 
-    [[nodiscard]] ParkGuard park(WorkerSession &session, Waker waker) noexcept {
-        const bool must_recheck = session.idle().park(waker);
+    [[nodiscard]] ParkGuard park(Idle::WorkerState &idle,
+                                 Waker waker) noexcept {
+        const bool must_recheck = idle.park(waker);
         const bool work_pending = must_recheck && has_shared_work();
-        return ParkGuard{session.idle(), !work_pending};
+        return ParkGuard{idle, !work_pending};
     }
 
   private:

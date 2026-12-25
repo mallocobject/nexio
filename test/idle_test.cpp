@@ -13,10 +13,7 @@
 #include <stop_token>
 #include <sys/epoll.h>
 #include <thread>
-#include <type_traits>
 #include <utility>
-
-static_assert(!std::is_default_constructible_v<nexio::async::detail::LoopKey>);
 
 // Signal after the worker registers for wakeups.
 static thread_local std::latch *entering_epoll = nullptr;

@@ -22,17 +22,17 @@ class Scheduler : util::noncopyable {
     class WorkerContext {
       public:
         explicit WorkerContext(Scheduler &scheduler)
-            : session_(scheduler.coordinator_, scheduler.local_) {
+            : registration_(scheduler.coordinator_.workers(), scheduler.local_),
+              idle_(scheduler.coordinator_.idle()) {
             // Loop 启动前提交的普通任务现在可以被窃取。
             scheduler.notify_batch();
         }
 
-        [[nodiscard]] Coordinator::WorkerSession &session() noexcept {
-            return session_;
-        }
-
       private:
-        Coordinator::WorkerSession session_;
+        friend class Scheduler;
+
+        WorkerRegistry::Registration registration_;
+        Idle::WorkerState idle_;
     };
 
     explicit Scheduler(
@@ -45,7 +45,7 @@ class Scheduler : util::noncopyable {
     }
 
     [[nodiscard]] ParkGuard park(WorkerContext &context, Waker waker) noexcept {
-        return coordinator_.park(context.session(), waker);
+        return coordinator_.park(context.idle_, waker);
     }
 
     bool has_peers() const noexcept {
@@ -111,13 +111,12 @@ class Scheduler : util::noncopyable {
     }
 
     [[nodiscard]] util::Expected<> run_ready(WorkerContext &context) {
-        auto &session = context.session();
         for (std::size_t remaining = budget; remaining > 0; --remaining) {
-            auto *task = next_task(session);
+            auto *task = next_task(context.idle_);
             if (!task) {
                 return {};
             }
-            session.finish_search();
+            context.idle_.finish_search();
             if (auto result = run_task(*task); !result) [[unlikely]] {
                 return result;
             }
@@ -194,11 +193,11 @@ class Scheduler : util::noncopyable {
         return std::exchange(run_next_, nullptr);
     }
 
-    TaskPromiseBase *next_task(Coordinator::WorkerSession &session) noexcept {
+    TaskPromiseBase *next_task(Idle::WorkerState &idle) noexcept {
         const bool check_global = global_tick_ + 1 == global_queue_interval;
         auto *task = pop_ready(check_global);
         if (!task) {
-            task = coordinator_.try_steal(session, local_);
+            task = coordinator_.try_steal(idle, local_);
         }
         if (task) {
             global_tick_ = check_global ? 0 : global_tick_ + 1;

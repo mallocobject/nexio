@@ -265,7 +265,7 @@ async::Task<util::Expected<int>> fetch_with_deadline() {
 ```
   上层调用 / Runtime::Worker                     异步原语 (Task / spawn / when_any / FdAwaiter / sleep_for)
               │                                                              │
-              │ 生命周期驱动 (run / drive_loop)                              │ detail::LoopKey 通行证窄接口
+              │ 生命周期驱动 (run / drive_loop)                              │ current_scheduler / current_reactor 窄函数
               ▼                                                              ▼
 ┌──────────────────────────────────────────────────────────────────────────────────────────┐
 │                                 Loop (Facade & Mediator)                                 │
@@ -297,7 +297,7 @@ async::Task<util::Expected<int>> fetch_with_deadline() {
   - `Reactor` 只包含 `Poller`、`TaskList` 与 `Waker`，可脱离 `Loop` 与 `Scheduler` 独立实例化和测试。
   - `Idle` 只保存和调用抽象 `Waker`，不感知 `epoll` 或 `eventfd` 系统调用。
   - `GlobalQueue`、`WorkerRegistry`、`Idle` 不再暴露游离全局单例，统一由 `Coordinator` 托管生命周期（常规场景共用 `Coordinator::shared()`，测试或隔离场景可按需构造独立 `Coordinator` 注入 `Scheduler`）。
-  - `Loop` 无任何业务原语 `friend` 声明，仅通过私有构造的 `detail::LoopKey` 向 `current_scheduler()`、`current_reactor()`、`drive_loop()` 三个内部窄函数授权，新增协程同步原语无需修改 `Loop`。
+  - `detail::Loop` 不对业务原语直接暴露友元，仅向同层的 `current_scheduler()`、`current_reactor()`、`drive_loop()` 三个窄入口函数授权，新增协程同步原语无需修改 `Loop`。
 
 ### 核心组件与会话职责
 
@@ -305,7 +305,7 @@ async::Task<util::Expected<int>> fetch_with_deadline() {
 | --- | --- |
 | `Runtime::Worker` | 在所属线程准备并驱动 `Loop`，记录首个错误码与首个异常，出错时请求停止并按需 `Drain` 收尾。 |
 | `Coordinator` | 跨线程协调聚合根，统一持有 `GlobalQueue`、`WorkerRegistry` 与 `Idle`，提供工作窃取、两阶段休眠与唤醒通知。 |
-| `Scheduler::WorkerContext` / `Coordinator::WorkerSession` | 在一次 `Loop` 驱动期间向所属 `Coordinator` 注册本地队列并绑定 `Idle::WorkerState`，析构时自动交接搜索名额并持写锁注销队列。 |
+| `Scheduler::WorkerContext` | 在一次 `Loop` 驱动期间向所属 `Coordinator` 注册本地队列并绑定 `Idle::WorkerState`，析构时自动交接搜索名额并持写锁注销队列。 |
 | `Idle::WorkerState` / `ParkGuard` | 管理当前线程搜索状态；`ParkGuard` 以 RAII 方式封装阻塞前的休眠登记、`seq_cst` 屏障后共享工作复查及退出作用域时的自动 `unpark`。 |
 
 ### 端到端协作与单轮执行流程
