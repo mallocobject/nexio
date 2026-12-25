@@ -78,7 +78,7 @@ struct LogBlock {
     }
 
     size_t len{0};
-    char data[kCap]{0};
+    char data[kCap];
 };
 
 inline void throw_system_error(const std::string &operation) {
@@ -137,42 +137,39 @@ class FileAppender {
         append(data.data(), data.size());
     }
 
-    void append(const char *data, size_t len);
+    void append(const char *data, size_t len) {
+        if (!data || !file_ || len == 0) {
+            return;
+        }
 
-    void flush();
+        const size_t written =
+            NEXIO_DETAIL_FWRITE_UNLOCKED(data, 1, len, file_);
+
+        if (written != len) {
+            if (ferror(file_)) {
+                throw_system_error("Failed to write log file");
+            }
+            throw_runtime_error("Partial write to log file");
+        }
+
+        written_bytes_ += len;
+    }
+
+    void flush() {
+        if (!file_) {
+            return;
+        }
+
+        if (fflush(file_) != 0) {
+            throw_system_error("Failed to flush log file");
+        }
+    }
 
   private:
     std::string path_;
     FILE *file_{nullptr};
     size_t written_bytes_{0};
 };
-
-inline void FileAppender::append(const char *data, size_t len) {
-    if (!data || !file_ || len == 0) {
-        return;
-    }
-
-    const size_t written = NEXIO_DETAIL_FWRITE_UNLOCKED(data, 1, len, file_);
-
-    if (written != len) {
-        if (ferror(file_)) {
-            throw_system_error("Failed to write log file");
-        }
-        throw_runtime_error("Partial write to log file");
-    }
-
-    written_bytes_ += len;
-}
-
-inline void FileAppender::flush() {
-    if (!file_) {
-        return;
-    }
-
-    if (fflush(file_) != 0) {
-        throw_system_error("Failed to flush log file");
-    }
-}
 
 class FileManager {
   public:
@@ -192,7 +189,27 @@ class FileManager {
         append(data.data(), data.size());
     }
 
-    void append(const char *data, size_t len);
+    void append(const char *data, size_t len) {
+        file_->append(data, len);
+        if (file_->written_bytes() > roll_size_) {
+            roll_file();
+            file_->reset_written_bytes();
+        } else {
+            count_++;
+            if (count_ >= check_per_count_) {
+                count_ = 0;
+                auto now = std::chrono::system_clock::now();
+                auto now_day = std::chrono::floor<std::chrono::days>(now);
+                if (now_day != last_day_) {
+                    roll_file(now);
+                } else if (now - last_flush_second_ >= flush_interval_) {
+                    last_flush_second_ =
+                        std::chrono::floor<std::chrono::seconds>(now);
+                    file_->flush();
+                }
+            }
+        }
+    }
 
     void flush() {
         file_->flush();
@@ -200,7 +217,30 @@ class FileManager {
 
   private:
     void roll_file(std::chrono::system_clock::time_point now =
-                       std::chrono::system_clock::now());
+                       std::chrono::system_clock::now()) {
+        last_roll_second_ = last_flush_second_ =
+            std::chrono::floor<std::chrono::seconds>(now);
+        last_day_ = std::chrono::floor<std::chrono::days>(now);
+
+        std::chrono::zoned_time zt{std::chrono::current_zone(),
+                                   last_roll_second_};
+
+        std::string path =
+            std::format("{}/{}{:%Y-%m-%dT%H-%M-%S}.log", dir_, prefix_, zt);
+        if (path == current_path_) {
+            path = std::format("{}/{}{:%Y-%m-%dT%H-%M-%S}-{}.log",
+                               dir_,
+                               prefix_,
+                               zt,
+                               ++same_second_count_);
+        } else {
+            same_second_count_ = 0;
+            current_path_ = path;
+        }
+
+        file_ = std::make_unique<FileAppender>(path);
+    }
+
     const std::string dir_;
     const std::string prefix_;
     const size_t roll_size_;
@@ -220,51 +260,6 @@ class FileManager {
     std::chrono::time_point<std::chrono::system_clock, std::chrono::seconds>
         last_flush_second_;
 };
-
-inline void FileManager::append(const char *data, size_t len) {
-    file_->append(data, len);
-    if (file_->written_bytes() > roll_size_) {
-        roll_file();
-        file_->reset_written_bytes();
-    } else {
-        count_++;
-        if (count_ >= check_per_count_) {
-            count_ = 0;
-            auto now = std::chrono::system_clock::now();
-            auto now_day = std::chrono::floor<std::chrono::days>(now);
-            if (now_day != last_day_) {
-                roll_file(now);
-            } else if (now - last_flush_second_ >= flush_interval_) {
-                last_flush_second_ =
-                    std::chrono::floor<std::chrono::seconds>(now);
-                file_->flush();
-            }
-        }
-    }
-}
-
-inline void FileManager::roll_file(std::chrono::system_clock::time_point now) {
-    last_roll_second_ = last_flush_second_ =
-        std::chrono::floor<std::chrono::seconds>(now);
-    last_day_ = std::chrono::floor<std::chrono::days>(now);
-
-    std::chrono::zoned_time zt{std::chrono::current_zone(), last_roll_second_};
-
-    std::string path =
-        std::format("{}/{}{:%Y-%m-%dT%H-%M-%S}.log", dir_, prefix_, zt);
-    if (path == current_path_) {
-        path = std::format("{}/{}{:%Y-%m-%dT%H-%M-%S}-{}.log",
-                           dir_,
-                           prefix_,
-                           zt,
-                           ++same_second_count_);
-    } else {
-        same_second_count_ = 0;
-        current_path_ = path;
-    }
-
-    file_ = std::make_unique<FileAppender>(path);
-}
 
 struct ProducerCtx {
     using Blocks = std::list<LogBlock>;
@@ -331,7 +326,42 @@ class AsyncLogger {
         wait_for_done();
     }
 
-    void append_message(std::string_view msg);
+    void append_message(std::string_view msg) {
+        if (msg.empty() || !accepting_.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        struct CachedProducer {
+            std::uint64_t owner_id;
+            ProducerCtx *ctx;
+        };
+        thread_local CachedProducer producer{0, nullptr};
+        if (producer.owner_id != id_ || producer.ctx == nullptr) {
+            producer = {id_, register_producer()};
+            if (producer.ctx == nullptr) {
+                return;
+            }
+        }
+
+        bool filled_block;
+        {
+            std::lock_guard lock(producer.ctx->mutex);
+            // The final drain takes the same lock. Any submission accepted here
+            // must finish copying before the writer can take its last batch.
+            if (!accepting_.load(std::memory_order_acquire)) {
+                return;
+            }
+            filled_block = producer.ctx->append(msg);
+        }
+
+        if (filled_block) {
+            {
+                std::lock_guard lock(cv_mtx_);
+                has_work_ = true;
+            }
+            cv_.notify_one();
+        }
+    }
 
     void wait_for_done() {
         std::lock_guard join_lock(join_mtx_);
@@ -348,15 +378,85 @@ class AsyncLogger {
     }
 
   private:
-    ProducerCtx *register_producer();
+    ProducerCtx *register_producer() {
+        std::lock_guard lock(reg_mtx_);
+        if (!accepting_.load(std::memory_order_acquire)) {
+            return nullptr;
+        }
+        return producers_.emplace_back(std::make_unique<ProducerCtx>()).get();
+    }
 
     void run(const std::string &dir,
              const std::string &prefix,
              size_t roll_size,
              std::chrono::seconds flush_interval,
-             size_t check_per_count);
+             size_t check_per_count) {
+        try {
+            FileManager out_file(
+                dir, prefix, roll_size, flush_interval, check_per_count);
+            bool done;
+            do {
+                bool idle;
+                {
+                    std::unique_lock lock(cv_mtx_);
+                    idle = !cv_.wait_for(lock, flush_interval, [this] {
+                        return has_work_ || done_;
+                    });
+                    has_work_ = false;
+                    done = done_;
+                }
+                drain(out_file, idle);
+            } while (!done);
+        } catch (const std::exception &e) {
+            accepting_.store(false, std::memory_order_release);
+            std::fprintf(stderr, "file logging disabled: %s\n", e.what());
+        }
+    }
 
-    void drain(FileManager &out_file, bool trim_recycled);
+    void drain(FileManager &out_file, bool trim_recycled) {
+        constexpr size_t idle_recycle_limit = 2;
+        std::vector<ProducerCtx *> snapshot;
+        {
+            std::lock_guard lock(reg_mtx_);
+            snapshot.reserve(producers_.size());
+            for (const auto &ctx : producers_) {
+                snapshot.push_back(ctx.get());
+            }
+        }
+
+        bool wrote_blocks = false;
+        for (auto *ctx : snapshot) {
+            ProducerCtx::Blocks blocks;
+            {
+                std::lock_guard lock(ctx->mutex);
+                if (ctx->pending.empty() &&
+                    (!trim_recycled ||
+                     ctx->recycled.size() <= idle_recycle_limit)) {
+                    continue;
+                }
+                blocks.splice(blocks.end(), ctx->pending);
+            }
+
+            for (const auto &block : blocks) {
+                out_file.append(block.data, block.len);
+            }
+            wrote_blocks |= !blocks.empty();
+
+            std::lock_guard lock(ctx->mutex);
+            ctx->recycled.splice(ctx->recycled.end(), blocks);
+            if (trim_recycled && ctx->recycled.size() > idle_recycle_limit) {
+                // Release the excess after dropping the producer's lock.
+                blocks.swap(ctx->recycled);
+                for (size_t i = 0; i < idle_recycle_limit; ++i) {
+                    ctx->recycled.splice(
+                        ctx->recycled.end(), blocks, blocks.begin());
+                }
+            }
+        }
+        if (wrote_blocks) {
+            out_file.flush();
+        }
+    }
 
     inline static std::uint64_t next_instance_id() noexcept {
         static std::atomic<std::uint64_t> seq{0};
@@ -377,123 +477,6 @@ class AsyncLogger {
     std::mutex join_mtx_;
     std::jthread thread_;
 };
-
-inline ProducerCtx *AsyncLogger::register_producer() {
-    std::lock_guard lock(reg_mtx_);
-    if (!accepting_.load(std::memory_order_acquire)) {
-        return nullptr;
-    }
-    return producers_.emplace_back(std::make_unique<ProducerCtx>()).get();
-}
-
-inline void AsyncLogger::append_message(std::string_view msg) {
-    if (msg.empty() || !accepting_.load(std::memory_order_acquire)) {
-        return;
-    }
-
-    struct CachedProducer {
-        std::uint64_t owner_id;
-        ProducerCtx *ctx;
-    };
-    thread_local CachedProducer producer{0, nullptr};
-    if (producer.owner_id != id_ || producer.ctx == nullptr) {
-        producer = {id_, register_producer()};
-        if (producer.ctx == nullptr) {
-            return;
-        }
-    }
-
-    bool filled_block;
-    {
-        std::lock_guard lock(producer.ctx->mutex);
-        // The final drain takes the same lock. Any submission accepted here
-        // must finish copying before the writer can take its last batch.
-        if (!accepting_.load(std::memory_order_acquire)) {
-            return;
-        }
-        filled_block = producer.ctx->append(msg);
-    }
-
-    if (filled_block) {
-        {
-            std::lock_guard lock(cv_mtx_);
-            has_work_ = true;
-        }
-        cv_.notify_one();
-    }
-}
-
-inline void AsyncLogger::drain(FileManager &out_file, bool trim_recycled) {
-    constexpr size_t idle_recycle_limit = 2;
-    std::vector<ProducerCtx *> snapshot;
-    {
-        std::lock_guard lock(reg_mtx_);
-        snapshot.reserve(producers_.size());
-        for (const auto &ctx : producers_) {
-            snapshot.push_back(ctx.get());
-        }
-    }
-
-    bool wrote_blocks = false;
-    for (auto *ctx : snapshot) {
-        ProducerCtx::Blocks blocks;
-        {
-            std::lock_guard lock(ctx->mutex);
-            if (ctx->pending.empty() &&
-                (!trim_recycled ||
-                 ctx->recycled.size() <= idle_recycle_limit)) {
-                continue;
-            }
-            blocks.splice(blocks.end(), ctx->pending);
-        }
-
-        for (const auto &block : blocks) {
-            out_file.append(block.data, block.len);
-        }
-        wrote_blocks |= !blocks.empty();
-
-        std::lock_guard lock(ctx->mutex);
-        ctx->recycled.splice(ctx->recycled.end(), blocks);
-        if (trim_recycled && ctx->recycled.size() > idle_recycle_limit) {
-            // Release the excess after dropping the producer's lock.
-            blocks.swap(ctx->recycled);
-            for (size_t i = 0; i < idle_recycle_limit; ++i) {
-                ctx->recycled.splice(
-                    ctx->recycled.end(), blocks, blocks.begin());
-            }
-        }
-    }
-    if (wrote_blocks) {
-        out_file.flush();
-    }
-}
-
-inline void AsyncLogger::run(const std::string &dir,
-                             const std::string &prefix,
-                             size_t roll_size,
-                             std::chrono::seconds flush_interval,
-                             size_t check_per_count) {
-    try {
-        FileManager out_file(
-            dir, prefix, roll_size, flush_interval, check_per_count);
-        bool done;
-        do {
-            bool idle;
-            {
-                std::unique_lock lock(cv_mtx_);
-                idle = !cv_.wait_for(lock, flush_interval, [this] {
-                    return has_work_ || done_;
-                });
-                has_work_ = false;
-                done = done_;
-            }
-            drain(out_file, idle);
-        } while (!done);
-    } catch (const std::exception &e) {
-        accepting_.store(false, std::memory_order_release);
-        std::fprintf(stderr, "file logging disabled: %s\n", e.what());
-    }
-}
 
 #ifdef _WIN32
 extern "C" {
@@ -669,7 +652,8 @@ output_log(LogLevel lv, std::string_view msg, const std::source_location &loc) {
                                    msg);
 
     if (log_file) {
-        log_file->append_message(fmsg + '\n');
+        fmsg.push_back('\n');
+        log_file->append_message(fmsg);
     }
 
     if (g_log_callback) {
@@ -678,9 +662,9 @@ output_log(LogLevel lv, std::string_view msg, const std::source_location &loc) {
         const char *color = level_color(lv);
         std::osyncstream sync_out(std::cout);
         if (color[0] != '\0') {
-            sync_out << color << fmsg << "\033[0m" << std::endl;
+            sync_out << color << fmsg << "\033[0m\n";
         } else {
-            sync_out << fmsg << std::endl;
+            sync_out << fmsg << '\n';
         }
     }
 }
