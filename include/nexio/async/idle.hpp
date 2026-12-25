@@ -1,29 +1,18 @@
 #pragma once
 
+#include "nexio/async/waker.hpp"
+#include "nexio/util/logger.hpp"
 #include "nexio/util/noncopyable.hpp"
 #include <atomic>
-#include <cerrno>
 #include <cstddef>
 #include <mutex>
-#include <sys/eventfd.h>
 
 namespace nexio::async::detail {
-inline void signal_wakeup(int fd) noexcept {
-    // EAGAIN 表示已有唤醒信号待处理。
-    while (::eventfd_write(fd, 1) < 0 && errno == EINTR) {
-    }
-}
-
 class Idle : util::noncopyable {
   public:
-    static Idle &shared() noexcept {
-        static Idle idle;
-        return idle;
-    }
-
     class WorkerState : util::noncopyable {
       public:
-        explicit WorkerState(Idle &idle = Idle::shared()) : idle_(idle) {
+        explicit WorkerState(Idle &idle) : idle_(idle) {
         }
 
         ~WorkerState() {
@@ -54,12 +43,14 @@ class Idle : util::noncopyable {
         }
 
         // 最后一个搜索者登记后复查队列，覆盖窃取失败到休眠之间的发布。
-        [[nodiscard]] bool park(int fd) noexcept {
+        [[nodiscard]] bool park(Waker waker) noexcept {
+            NEXIO_ASSERT(static_cast<bool>(waker),
+                         "parking with an empty waker");
             std::lock_guard lock(idle_.mutex_);
             if (searching_) {
                 leave_search();
             }
-            wake_fd_ = fd;
+            waker_ = waker;
             link();
             if (idle_.searchers_ != 0) {
                 return false;
@@ -106,11 +97,12 @@ class Idle : util::noncopyable {
                 next_->prev_ = prev_;
             }
             prev_ = nullptr;
+            waker_ = {};
         }
 
         Idle &idle_;
         bool searching_{false};
-        int wake_fd_{-1};
+        Waker waker_{};
         WorkerState *next_{};
         WorkerState **prev_{};
     };
@@ -130,10 +122,11 @@ class Idle : util::noncopyable {
             return;
         }
         auto *sleeper = sleepers_;
+        const Waker waker = sleeper->waker_;
         sleeper->unlink();
         ++searchers_;
         can_wake_.store(false, std::memory_order_release);
-        signal_wakeup(sleeper->wake_fd_);
+        waker();
     }
 
     std::mutex mutex_;

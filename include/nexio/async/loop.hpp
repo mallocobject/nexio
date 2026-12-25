@@ -5,44 +5,39 @@
 #include "nexio/async/task_context.hpp"
 #include "nexio/util/expected.hpp"
 #include "nexio/util/noncopyable.hpp"
-#include <cstdint>
 #include <experimental/scope>
 #include <stop_token>
 #include <utility>
 
 namespace nexio::async {
 class Loop;
-template <detail::TaskValue T>
-class Task;
-
-template <typename T>
-[[nodiscard]] util::Expected<> spawn(Task<T> task, std::stop_token token = {});
-
-template <std::uint32_t EventType>
-struct FdAwaiter;
 
 namespace detail {
-template <typename Dura>
-struct TimerAwaiter;
+enum class RunMode { Once, UntilIdle, Resident, Drain };
 
-template <typename... Ts>
-class WhenAnyAwaiter;
+struct InitialTask {
+    CoroutineFrame frame;
+    TaskCompletion completion;
+};
+
+Scheduler &current_scheduler();
+Reactor &current_reactor();
+[[nodiscard]] util::Expected<> drive_loop(Loop &loop,
+                                          RunMode mode,
+                                          const std::stop_token &stop = {},
+                                          InitialTask *entry = nullptr);
+
+class LoopKey {
+    LoopKey() = default;
+
+    friend Scheduler &current_scheduler();
+    friend Reactor &current_reactor();
+    friend util::Expected<>
+    drive_loop(Loop &, RunMode, const std::stop_token &, InitialTask *);
+};
 } // namespace detail
 
 class Loop : util::noncopyable {
-  private:
-    friend class Runtime;
-    template <detail::TaskValue T>
-    friend class Task;
-    template <typename T>
-    friend util::Expected<> spawn(Task<T>, std::stop_token);
-    template <std::uint32_t EventType>
-    friend struct FdAwaiter;
-    template <typename Dura>
-    friend struct detail::TimerAwaiter;
-    template <typename... Ts>
-    friend class detail::WhenAnyAwaiter;
-
   public:
     static Loop &current() {
         thread_local Loop instance;
@@ -71,37 +66,70 @@ class Loop : util::noncopyable {
     }
 
     [[nodiscard]] util::Expected<> run(std::stop_token stop = {}) {
-        return drive(RunMode::Resident, stop);
+        return drive(detail::RunMode::Resident, stop);
     }
 
     [[nodiscard]] util::Expected<> run_until_idle() {
-        return drive(RunMode::UntilIdle);
+        return drive(detail::RunMode::UntilIdle);
     }
 
     [[nodiscard]] util::Expected<> run_once() {
-        return drive(RunMode::Once);
+        return drive(detail::RunMode::Once);
+    }
+
+    [[nodiscard]] detail::Scheduler &scheduler(detail::LoopKey) noexcept {
+        return scheduler_;
+    }
+
+    [[nodiscard]] detail::Reactor &reactor(detail::LoopKey) noexcept {
+        return reactor_;
+    }
+
+    [[nodiscard]] util::Expected<>
+    drive_prepared(detail::LoopKey,
+                   detail::RunMode mode,
+                   const std::stop_token &stop = {},
+                   detail::InitialTask *entry = nullptr) {
+        return drive_prepared(mode, stop, entry);
     }
 
   private:
-    enum class RunMode { Once, UntilIdle, Resident, Drain };
-
-    struct InitialTask {
-        detail::CoroutineFrame frame;
-        detail::TaskCompletion completion;
-    };
-
     Loop() = default;
 
-    util::Expected<> drive(RunMode mode, const std::stop_token &stop = {}) {
+    util::Expected<> drive(detail::RunMode mode,
+                           const std::stop_token &stop = {}) {
         if (auto result = prepare(); !result) [[unlikely]] {
             return result;
         }
         return drive_prepared(mode, stop);
     }
 
-    util::Expected<> drive_prepared(RunMode mode,
+    util::Expected<> poll_io(detail::Scheduler::WorkerContext &context,
+                             bool allow_wait) {
+        detail::TaskList io_ready;
+        reactor_.drain_local_cancellations(io_ready);
+
+        const bool should_block =
+            allow_wait && io_ready.empty() && !scheduler_.has_ready();
+        int timeout_ms = should_block ? reactor_.next_timeout_ms() : 0;
+
+        util::Expected<> poll_result;
+        {
+            auto park_guard = (timeout_ms != 0)
+                                  ? scheduler_.park(context, reactor_.waker())
+                                  : detail::ParkGuard{};
+            if (!park_guard.can_block()) {
+                timeout_ms = 0;
+            }
+            poll_result = reactor_.poll(timeout_ms, io_ready);
+        }
+        scheduler_.wake_batch(io_ready);
+        return poll_result;
+    }
+
+    util::Expected<> drive_prepared(detail::RunMode mode,
                                     const std::stop_token &stop = {},
-                                    InitialTask *entry = nullptr) {
+                                    detail::InitialTask *entry = nullptr) {
         auto context = scheduler_.register_worker();
         running_ = true;
         std::experimental::scope_exit reset{[this] { running_ = false; }};
@@ -114,34 +142,50 @@ class Loop : util::noncopyable {
                 std::move(entry->frame), stop, entry->completion);
         }
 
-        const bool draining = mode == RunMode::Drain;
+        const bool draining = mode == detail::RunMode::Drain;
         bool initial_probe = scheduler_.has_peers();
         while (true) {
             const bool resident =
-                mode == RunMode::Resident && !stop.stop_requested();
+                mode == detail::RunMode::Resident && !stop.stop_requested();
             const bool can_wait = resident || reactor_.has_pending();
             if (!can_wait && !initial_probe && !scheduler_.has_ready()) {
                 return {};
             }
-            auto poll_result =
-                reactor_.poll(context.idle, can_wait && !initial_probe);
+            auto poll_result = poll_io(context, can_wait && !initial_probe);
             initial_probe = false;
             if (!poll_result) [[unlikely]] {
-                // 轮询失败时，Reactor 仍可能已将取消的任务移入就绪队列。
+                // 轮询失败时，poll_io 仍可能已将取消的任务移入就绪队列。
                 if (!draining || !scheduler_.has_ready()) {
                     return poll_result;
                 }
             }
 
             auto result = scheduler_.run_ready(context);
-            if (mode == RunMode::Once || (!result && !draining)) {
+            if (mode == detail::RunMode::Once || (!result && !draining)) {
                 return result;
             }
         }
     }
 
     detail::Scheduler scheduler_;
-    detail::Reactor reactor_{scheduler_};
+    detail::Reactor reactor_;
     bool running_{false};
 };
+
+namespace detail {
+inline Scheduler &current_scheduler() {
+    return Loop::current().scheduler(LoopKey{});
+}
+
+inline Reactor &current_reactor() {
+    return Loop::current().reactor(LoopKey{});
+}
+
+[[nodiscard]] inline util::Expected<> drive_loop(Loop &loop,
+                                                 RunMode mode,
+                                                 const std::stop_token &stop,
+                                                 InitialTask *entry) {
+    return loop.drive_prepared(LoopKey{}, mode, stop, entry);
+}
+} // namespace detail
 } // namespace nexio::async

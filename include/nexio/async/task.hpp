@@ -14,7 +14,20 @@
 #define co_awaits co_await co_await
 
 namespace nexio::async {
+template <detail::TaskValue T = void>
+class Task;
+
+template <typename T>
+[[nodiscard]] util::Expected<> spawn(Task<T> task, std::stop_token token = {});
+
+[[nodiscard]] constexpr detail::CurrentStopToken current_stop_token() noexcept {
+    return {};
+}
+
 namespace detail {
+template <typename... Ts>
+class WhenAnyAwaiter;
+
 template <typename T>
 struct TaskReturn {
     std::optional<TaskResult<T>> value_;
@@ -86,7 +99,7 @@ struct TaskPromise final : TaskPromiseBase, TaskReturn<T> {
 
 } // namespace detail
 
-template <detail::TaskValue T = void>
+template <detail::TaskValue T>
 class [[nodiscard]] Task {
   public:
     using promise_type = detail::TaskPromise<T>;
@@ -147,7 +160,7 @@ class [[nodiscard]] Task {
         template <typename P>
         bool await_suspend(std::coroutine_handle<P> caller) noexcept {
             parent_ = &caller.promise();
-            auto &scheduler = Loop::current().scheduler_;
+            auto &scheduler = detail::current_scheduler();
             const auto submitted = scheduler.defer_child(
                 std::move(frame_), parent_->token, {complete, this});
             if (!submitted) [[unlikely]] {
@@ -180,7 +193,7 @@ class [[nodiscard]] Task {
             }
 
             promise.handle.destroy();
-            Loop::current().scheduler_.wake(*awaiter.parent_);
+            detail::current_scheduler().wake(*awaiter.parent_);
             return {};
         }
 
@@ -198,9 +211,9 @@ util::Expected<> spawn(Task<T> task, std::stop_token token) {
     if (!task.frame_) [[unlikely]] {
         return util::Unexpected{util::make_error_code(util::Error::EmptyTask)};
     }
-    Loop::current().scheduler_.submit(std::move(task.frame_),
-                                      std::move(token),
-                                      {Task<T>::complete_detached, nullptr});
+    detail::current_scheduler().submit(std::move(task.frame_),
+                                       std::move(token),
+                                       {Task<T>::complete_detached, nullptr});
     return {};
 }
 } // namespace nexio::async

@@ -1,19 +1,22 @@
 #include "nexio/async/idle.hpp"
+#include "nexio/async/reactor.hpp"
 #include "nexio/async/scheduler.hpp"
 #include "nexio/async/sleep.hpp"
-#include "nexio/util/unique_fd.hpp"
+#include "nexio/async/waker.hpp"
 #include "ready_queue_test.hpp"
 #include <array>
+#include <atomic>
 #include <barrier>
-#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <latch>
 #include <stop_token>
 #include <sys/epoll.h>
-#include <sys/eventfd.h>
 #include <thread>
+#include <type_traits>
 #include <utility>
+
+static_assert(!std::is_default_constructible_v<nexio::async::detail::LoopKey>);
 
 // Signal after the worker registers for wakeups.
 static thread_local std::latch *entering_epoll = nullptr;
@@ -27,45 +30,64 @@ __wrap_epoll_wait(int fd, epoll_event *events, int max_events, int timeout) {
 }
 
 namespace queue_test {
+struct SignalCounter {
+    std::atomic<std::size_t> wakes{0};
+
+    static void notify(void *context) noexcept {
+        static_cast<SignalCounter *>(context)->wakes.fetch_add(
+            1, std::memory_order_release);
+    }
+
+    async::detail::Waker waker() noexcept {
+        return {&SignalCounter::notify, this};
+    }
+
+    bool consume_one() noexcept {
+        return wakes.exchange(0, std::memory_order_acquire) == 1;
+    }
+
+    bool empty() const noexcept {
+        return wakes.load(std::memory_order_acquire) == 0;
+    }
+};
+
 void test_idle_after_miss() {
-    Scheduler scheduler;
+    Coordinator coordinator;
+    Scheduler scheduler{coordinator};
     auto context = scheduler.register_worker();
     LocalQueue other;
-    WorkerRegistry::Registration peer{WorkerRegistry::shared(), other};
+    WorkerRegistry::Registration peer{coordinator.workers(), other};
     check(scheduler.run_ready(context) && !scheduler.has_shared_work(),
           "unexpected work after an empty steal");
     TaskPromiseBase task;
-    other.push(task, GlobalQueue::shared());
-    Idle::shared().notify_one();
-    nexio::util::UniqueFd fd{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
-    check(fd >= 0 && context.idle.park(fd) && scheduler.has_shared_work(),
-          "missed publication between a failed steal and park");
-    context.idle.unpark();
-    check(other.pop(GlobalQueue::shared()) == &task, "lost published task");
+    other.push(task, coordinator.global());
+    coordinator.notify_one();
+    SignalCounter signal;
+    {
+        auto guard = scheduler.park(context, signal.waker());
+        check(!guard.can_block() && scheduler.has_shared_work(),
+              "missed publication between a failed steal and park");
+    }
+    check(other.pop(coordinator.global()) == &task, "lost published task");
 }
 
 void test_idle_handoff() {
     Idle idle;
     Idle::WorkerState first{idle}, second{idle}, searcher{idle};
-    nexio::util::UniqueFd a{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
-    nexio::util::UniqueFd b{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
-    check(a >= 0 && b >= 0 && first.park(a) && second.park(b),
+    SignalCounter a, b;
+    check(first.park(a.waker()) && second.park(b.waker()),
           "failed to register sleepers");
     check(searcher.try_search(3), "initial search denied");
     idle.notify_one();
-    eventfd_t value;
-    check(::eventfd_read(a, &value) < 0 && ::eventfd_read(b, &value) < 0,
-          "woke another worker during a search");
+    check(a.empty() && b.empty(), "woke another worker during a search");
     searcher.finish_search();
     idle.notify_one();
-    check(::eventfd_read(b, &value) == 0 && value == 1 &&
-              ::eventfd_read(a, &value) < 0,
+    check(b.consume_one() && a.empty(),
           "search reservation failed to suppress duplicate wakeups");
     second.unpark();
     check(!searcher.try_search(2), "too many simultaneous searchers");
     second.finish_search();
-    check(::eventfd_read(a, &value) == 0 && value == 1,
-          "last searcher did not hand off work");
+    check(a.consume_one(), "last searcher did not hand off work");
     first.unpark();
 }
 
@@ -76,8 +98,7 @@ void test_park_publication_race() {
     LocalQueue local;
     GlobalQueue global;
     TaskPromiseBase task;
-    nexio::util::UniqueFd fd{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
-    check(fd >= 0, "eventfd failed");
+    SignalCounter signal;
     std::barrier sync{2};
     std::jthread publisher([&] {
         for (int i = 0; i < rounds; ++i) {
@@ -91,10 +112,9 @@ void test_park_publication_race() {
     for (int i = 0; i < rounds; ++i) {
         check(sleeper.try_search(2), "search reservation leaked");
         sync.arrive_and_wait();
-        const bool visible = sleeper.park(fd) && !local.empty();
+        const bool visible = sleeper.park(signal.waker()) && !local.empty();
         sync.arrive_and_wait();
-        eventfd_t count{};
-        const bool signalled = ::eventfd_read(fd, &count) == 0 && count == 1;
+        const bool signalled = signal.consume_one();
         check(visible || signalled,
               "publication missed both recheck and wakeup");
         sleeper.unpark();
@@ -103,13 +123,14 @@ void test_park_publication_race() {
 }
 
 void test_io_batch_notification() {
-    Scheduler scheduler;
+    Coordinator coordinator;
+    Scheduler scheduler{coordinator};
     auto context = scheduler.register_worker();
     LocalQueue other;
-    WorkerRegistry::Registration peer{WorkerRegistry::shared(), other};
-    Idle::WorkerState sleeper;
-    nexio::util::UniqueFd fd{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
-    check(fd >= 0 && sleeper.park(fd), "failed to park batch receiver");
+    WorkerRegistry::Registration peer{coordinator.workers(), other};
+    Idle::WorkerState sleeper{coordinator.idle()};
+    SignalCounter signal;
+    check(sleeper.park(signal.waker()), "failed to park batch receiver");
     std::array<TaskPromiseBase, 3> tasks;
     for (auto &task : tasks) {
         task.state = async::detail::TaskState::Waiting;
@@ -117,24 +138,85 @@ void test_io_batch_notification() {
     TaskList batch;
     batch.push_back(tasks[0]);
     scheduler.wake_batch(batch);
-    eventfd_t count;
-    check(batch.empty() && ::eventfd_read(fd, &count) < 0 && errno == EAGAIN,
+    check(batch.empty() && signal.empty(),
           "a single I/O completion woke a thief");
     batch.push_back(tasks[1]);
     batch.push_back(tasks[2]);
     scheduler.wake_batch(batch);
-    check(batch.empty() && ::eventfd_read(fd, &count) == 0 && count == 1,
+    check(batch.empty() && signal.consume_one(),
           "batch did not signal exactly one worker");
     sleeper.unpark();
     for (auto &task : tasks) {
         check(task.state == async::detail::TaskState::Ready,
               "I/O task not ready");
     }
-    check(WorkerRegistry::shared().steal(other) == &tasks[0] &&
-              other.pop(GlobalQueue::shared()) == &tasks[1] &&
-              WorkerRegistry::shared().steal(other) == &tasks[2] &&
+    check(coordinator.workers().steal(other) == &tasks[0] &&
+              other.pop(coordinator.global()) == &tasks[1] &&
+              coordinator.workers().steal(other) == &tasks[2] &&
               !scheduler.has_ready(),
           "batch lost FIFO order");
+}
+
+void test_isolated_coordinators() {
+    Coordinator first_coord, second_coord;
+    Scheduler first_sched{first_coord}, second_sched{second_coord};
+    auto first_ctx = first_sched.register_worker();
+    auto second_ctx = second_sched.register_worker();
+
+    SignalCounter second_signal;
+    {
+        auto guard = second_sched.park(second_ctx, second_signal.waker());
+        check(guard.can_block(), "isolated empty coordinator refused to block");
+
+        std::array<TaskPromiseBase, 3> tasks;
+        for (auto &task : tasks) {
+            task.state = async::detail::TaskState::Waiting;
+        }
+        TaskList batch;
+        for (auto &task : tasks) {
+            batch.push_back(task);
+        }
+        first_sched.wake_batch(batch);
+        check(second_signal.empty() && !second_sched.has_shared_work() &&
+                  !second_sched.has_ready(),
+              "work leaked across isolated coordinators");
+    }
+    check(second_sched.run_ready(second_ctx) && first_sched.has_local_ready(),
+          "isolated scheduler stole across coordinators");
+}
+
+void test_standalone_reactor() {
+    async::detail::Reactor reactor;
+    check(reactor.prepare().has_value() && !reactor.has_pending() &&
+              reactor.next_timeout_ms() == -1,
+          "standalone reactor prepare failed");
+
+    std::stop_source stop;
+    TaskPromiseBase timer_task, cancelled_task;
+    timer_task.state = async::detail::TaskState::Waiting;
+    cancelled_task.state = async::detail::TaskState::Waiting;
+    cancelled_task.token = stop.get_token();
+
+    nexio::util::Expected<> timer_res, cancel_res;
+    check(reactor.wait(timer_task, std::chrono::nanoseconds{0}, timer_res) &&
+              reactor.wait(cancelled_task, std::chrono::hours{1}, cancel_res) &&
+              reactor.has_pending(),
+          "standalone reactor wait registration failed");
+
+    stop.request_stop();
+    TaskList ready;
+    // Direct poll with long timeout must not block when local cancellation is
+    // pending.
+    check(reactor.poll(5000, ready).has_value() && !reactor.has_pending(),
+          "standalone reactor poll failed");
+    check(ready.pop_front() == &cancelled_task &&
+              ready.pop_front() == &timer_task && ready.empty(),
+          "standalone reactor ready order mismatch");
+    check(!cancel_res &&
+              cancel_res.error() ==
+                  nexio::util::make_error_code(nexio::util::Error::Cancelled) &&
+              timer_res.has_value(),
+          "standalone reactor wait outcomes mismatch");
 }
 
 async::Task<> wait_for_work() {
@@ -226,6 +308,8 @@ void run_idle_tests() {
     test_idle_handoff();
     test_park_publication_race();
     test_io_batch_notification();
+    test_isolated_coordinators();
+    test_standalone_reactor();
     auto &loop = async::Loop::current();
     test_wake_thief(loop);
     test_stop_idle_worker();

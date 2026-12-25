@@ -1,9 +1,9 @@
 #pragma once
 
-#include "nexio/async/idle.hpp"
+#include "nexio/async/coordinator.hpp"
 #include "nexio/async/local_queue.hpp"
 #include "nexio/async/task_list.hpp"
-#include "nexio/async/worker_registry.hpp"
+#include "nexio/async/waker.hpp"
 #include "nexio/util/expected.hpp"
 #include "nexio/util/logger.hpp"
 #include "nexio/util/noncopyable.hpp"
@@ -15,30 +15,41 @@ namespace nexio::async::detail {
 class Scheduler : util::noncopyable {
   public:
     static constexpr std::size_t budget = 256;
-    static constexpr std::size_t global_queue_interval = 61;
+    static constexpr std::size_t global_queue_interval = 64;
     static constexpr std::size_t run_next_limit = 3;
     static_assert(global_queue_interval > 1);
 
     class WorkerContext {
-      private:
-        WorkerRegistry::Registration registration_;
-
       public:
         explicit WorkerContext(Scheduler &scheduler)
-            : registration_(scheduler.workers_, scheduler.local_) {
+            : session_(scheduler.coordinator_, scheduler.local_) {
             // Loop 启动前提交的普通任务现在可以被窃取。
             scheduler.notify_batch();
         }
 
-        Idle::WorkerState idle{};
+        [[nodiscard]] Coordinator::WorkerSession &session() noexcept {
+            return session_;
+        }
+
+      private:
+        Coordinator::WorkerSession session_;
     };
+
+    explicit Scheduler(
+        Coordinator &coordinator = Coordinator::shared()) noexcept
+        : coordinator_(coordinator) {
+    }
 
     [[nodiscard]] WorkerContext register_worker() {
         return WorkerContext{*this};
     }
 
+    [[nodiscard]] ParkGuard park(WorkerContext &context, Waker waker) noexcept {
+        return coordinator_.park(context.session(), waker);
+    }
+
     bool has_peers() const noexcept {
-        return workers_.has_peers();
+        return coordinator_.has_peers();
     }
 
     bool has_local_ready() const noexcept {
@@ -46,11 +57,11 @@ class Scheduler : util::noncopyable {
     }
 
     bool has_ready() const noexcept {
-        return has_local_ready() || !global_.empty();
+        return has_local_ready() || !coordinator_.global().empty();
     }
 
     bool has_shared_work() const noexcept {
-        return !global_.empty() || (has_peers() && workers_.has_work());
+        return coordinator_.has_shared_work();
     }
 
     // 入口只由调用线程认领，不进入可窃取的本地队列。
@@ -91,20 +102,22 @@ class Scheduler : util::noncopyable {
         if (ready.empty()) {
             return;
         }
+        auto &global = coordinator_.global();
         while (auto *task = ready.pop_front()) {
             mark_ready(*task);
-            local_.push(*task, global_);
+            local_.push(*task, global);
         }
         notify_batch();
     }
 
     [[nodiscard]] util::Expected<> run_ready(WorkerContext &context) {
+        auto &session = context.session();
         for (std::size_t remaining = budget; remaining > 0; --remaining) {
-            auto *task = next_task(context.idle);
+            auto *task = next_task(session);
             if (!task) {
                 return {};
             }
-            context.idle.finish_search();
+            session.finish_search();
             if (auto result = run_task(*task); !result) [[unlikely]] {
                 return result;
             }
@@ -119,20 +132,20 @@ class Scheduler : util::noncopyable {
   private:
     void notify_batch() noexcept {
         const std::size_t local_reserve = run_next_ ? 0 : 1;
-        if (!global_.empty() ||
+        if (!coordinator_.global().empty() ||
             (has_peers() && local_.size() > local_reserve)) {
-            Idle::shared().notify_one();
+            coordinator_.notify_one();
         }
     }
 
     void notify_peers() noexcept {
-        if (has_peers() || !global_.empty()) {
-            Idle::shared().notify_one();
+        if (has_peers() || !coordinator_.global().empty()) {
+            coordinator_.notify_one();
         }
     }
 
     void enqueue(TaskPromiseBase &task) noexcept {
-        local_.push(task, global_);
+        local_.push(task, coordinator_.global());
         notify_peers();
     }
 
@@ -159,8 +172,9 @@ class Scheduler : util::noncopyable {
     }
 
     TaskPromiseBase *pop_ready(bool check_global) noexcept {
+        auto &global = coordinator_.global();
         if (check_global && has_local_ready()) {
-            if (auto *task = global_.pop_front()) {
+            if (auto *task = global.pop_front()) {
                 run_next_streak_ = 0;
                 return task;
             }
@@ -173,21 +187,18 @@ class Scheduler : util::noncopyable {
         }
 
         run_next_streak_ = 0;
-        if (auto *task = local_.pop(global_)) {
+        if (auto *task = local_.pop(global)) {
             return task;
         }
         // 让出优先级时，本地队列可能已被其他线程取空。
         return std::exchange(run_next_, nullptr);
     }
 
-    TaskPromiseBase *next_task(Idle::WorkerState &idle) noexcept {
+    TaskPromiseBase *next_task(Coordinator::WorkerSession &session) noexcept {
         const bool check_global = global_tick_ + 1 == global_queue_interval;
         auto *task = pop_ready(check_global);
         if (!task) {
-            const auto worker_count = workers_.size();
-            if (worker_count > 1 && idle.try_search(worker_count)) {
-                task = workers_.steal(local_);
-            }
+            task = coordinator_.try_steal(session, local_);
         }
         if (task) {
             global_tick_ = check_global ? 0 : global_tick_ + 1;
@@ -199,8 +210,9 @@ class Scheduler : util::noncopyable {
         if (pending_.size() == 1) {
             schedule_next(*pending_.pop_front());
         } else if (!pending_.empty()) {
+            auto &global = coordinator_.global();
             while (auto *child = pending_.pop_front()) {
-                local_.push(*child, global_);
+                local_.push(*child, global);
             }
             notify_peers();
         }
@@ -228,8 +240,7 @@ class Scheduler : util::noncopyable {
     TaskList pending_;
     TaskPromiseBase *run_next_{nullptr};
     LocalQueue local_;
-    GlobalQueue &global_{GlobalQueue::shared()};
-    WorkerRegistry &workers_{WorkerRegistry::shared()};
+    Coordinator &coordinator_;
     std::size_t global_tick_{0};
     std::size_t run_next_streak_{0};
 };

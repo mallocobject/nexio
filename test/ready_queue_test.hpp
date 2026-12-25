@@ -1,11 +1,13 @@
 #pragma once
 
+#include "nexio/async/coordinator.hpp"
 #include "nexio/async/task.hpp"
 #include <cstddef>
 #include <stdexcept>
 
 namespace queue_test {
 namespace async = nexio::async;
+using async::detail::Coordinator;
 using async::detail::GlobalQueue;
 using async::detail::Idle;
 using async::detail::LocalQueue;

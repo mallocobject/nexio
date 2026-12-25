@@ -71,7 +71,7 @@ class Runtime : util::noncopyable {
 
         void run(std::latch &ready,
                  std::stop_source &stop,
-                 Loop::InitialTask *initial) noexcept {
+                 detail::InitialTask *initial) noexcept {
             if (!invoke(prepare_loop)) {
                 stop.request_stop();
             }
@@ -83,8 +83,8 @@ class Runtime : util::noncopyable {
 
             auto &loop = Loop::current();
             auto drive = [&] {
-                return loop.drive_prepared(
-                    Loop::RunMode::Resident, stop.get_token(), initial);
+                return detail::drive_loop(
+                    loop, detail::RunMode::Resident, stop.get_token(), initial);
             };
             if (invoke(drive)) {
                 return;
@@ -92,8 +92,9 @@ class Runtime : util::noncopyable {
 
             stop.request_stop();
             if (loop.has_work()) {
-                invoke(
-                    [&] { return loop.drive_prepared(Loop::RunMode::Drain); });
+                invoke([&] {
+                    return detail::drive_loop(loop, detail::RunMode::Drain);
+                });
             }
         }
 
@@ -128,7 +129,7 @@ class Runtime : util::noncopyable {
                 std::size_t worker_count,
                 detail::TaskCompletion::CompleteFn complete) {
         EntryContext entry;
-        Loop::InitialTask initial{std::move(frame), {complete, &entry}};
+        detail::InitialTask initial{std::move(frame), {complete, &entry}};
         std::vector<Worker> workers(worker_count);
         std::latch ready{static_cast<std::ptrdiff_t>(worker_count)};
 

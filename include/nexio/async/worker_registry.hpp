@@ -15,11 +15,6 @@
 namespace nexio::async::detail {
 class WorkerRegistry : util::noncopyable {
   public:
-    static WorkerRegistry &shared() noexcept {
-        static WorkerRegistry registry;
-        return registry;
-    }
-
     class Registration : util::noncopyable {
       public:
         Registration(WorkerRegistry &registry, LocalQueue &queue)

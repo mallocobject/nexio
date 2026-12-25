@@ -1,9 +1,8 @@
 #pragma once
 
-#include "nexio/async/idle.hpp"
 #include "nexio/async/poller.hpp"
-#include "nexio/async/scheduler.hpp"
 #include "nexio/async/task_list.hpp"
+#include "nexio/async/waker.hpp"
 #include "nexio/util/expected.hpp"
 #include "nexio/util/logger.hpp"
 #include "nexio/util/noncopyable.hpp"
@@ -63,8 +62,7 @@ class Reactor : util::noncopyable {
     };
 
   public:
-    explicit Reactor(Scheduler &scheduler) : scheduler_(scheduler) {
-    }
+    Reactor() = default;
 
     [[nodiscard]] util::Expected<> prepare() {
         if (wake_fd_ >= 0) {
@@ -85,28 +83,50 @@ class Reactor : util::noncopyable {
         return {};
     }
 
-    bool has_pending() const noexcept {
+    [[nodiscard]] bool has_pending() const noexcept {
         return !waits_.empty();
     }
 
     void wake() const noexcept {
-        signal_wakeup(wake_fd_);
+        // EAGAIN 表示已有唤醒信号待处理。
+        while (::eventfd_write(wake_fd_, 1) < 0 && errno == EINTR) {
+        }
     }
 
-    [[nodiscard]] util::Expected<> poll(Idle::WorkerState &idle,
-                                        bool can_wait) {
-        TaskList ready;
+    [[nodiscard]] Waker waker() const noexcept {
+        return Waker{&Reactor::wake_thunk, const_cast<Reactor *>(this)};
+    }
+
+    [[nodiscard]] int next_timeout_ms() const noexcept {
+        if (timers_.empty()) {
+            return -1;
+        }
+
+        const auto delay = std::chrono::ceil<Milliseconds>(
+            timers_.begin()->first - Clock::now());
+        const auto limit = Milliseconds{std::numeric_limits<int>::max()};
+        return static_cast<int>(
+            std::clamp(delay, Milliseconds::zero(), limit).count());
+    }
+
+    void drain_local_cancellations(TaskList &ready) {
         for (WaitId id : local_cancellations_) {
             complete_wait(id, ready);
         }
         local_cancellations_.clear();
+    }
 
-        auto events = poll_events(idle, can_wait && ready.empty());
+    [[nodiscard]] util::Expected<> poll(int timeout_ms, TaskList &ready) {
+        if (!local_cancellations_.empty()) {
+            drain_local_cancellations(ready);
+            timeout_ms = 0;
+        }
+
+        auto events = poller_.wait(timeout_ms);
         if (!events) [[unlikely]] {
             if (remote_stop_pending_.load(std::memory_order_acquire)) {
                 drain_wakeup(ready);
             }
-            scheduler_.wake_batch(ready);
             return util::Unexpected{events.error()};
         }
         for (const auto &event : *events) {
@@ -122,7 +142,6 @@ class Reactor : util::noncopyable {
         while (!timers_.empty() && timers_.begin()->first <= now) {
             complete_wait(timers_.begin()->second, ready);
         }
-        scheduler_.wake_batch(ready);
 
         return {};
     }
@@ -175,31 +194,8 @@ class Reactor : util::noncopyable {
     }
 
   private:
-    util::Expected<Poller::Events> poll_events(Idle::WorkerState &idle,
-                                               bool can_wait) {
-        const int timeout =
-            can_wait && !scheduler_.has_ready() ? poll_timeout_ms() : 0;
-        if (timeout == 0) {
-            return poller_.wait(0);
-        }
-
-        const bool work_pending =
-            idle.park(wake_fd_) && scheduler_.has_shared_work();
-        auto events = poller_.wait(work_pending ? 0 : timeout);
-        idle.unpark();
-        return events;
-    }
-
-    int poll_timeout_ms() const noexcept {
-        if (timers_.empty()) {
-            return -1;
-        }
-
-        const auto delay = std::chrono::ceil<Milliseconds>(
-            timers_.begin()->first - Clock::now());
-        const auto limit = Milliseconds{std::numeric_limits<int>::max()};
-        return static_cast<int>(
-            std::clamp(delay, Milliseconds::zero(), limit).count());
+    static void wake_thunk(void *context) noexcept {
+        static_cast<const Reactor *>(context)->wake();
     }
 
     void wake_for_stop() noexcept {
@@ -247,7 +243,6 @@ class Reactor : util::noncopyable {
         ready.push_back(record.task);
     }
 
-    Scheduler &scheduler_;
     const std::thread::id owner_{std::this_thread::get_id()};
     Poller poller_;
     util::UniqueFd wake_fd_;

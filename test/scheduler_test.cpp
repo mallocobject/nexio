@@ -162,7 +162,7 @@ struct StealBatch {
 
     async::Task<> visit(std::size_t id) {
         if (id == 0 && global_count) {
-            check(GlobalQueue::shared().size() == global_count / 2,
+            check(Coordinator::shared().global().size() == global_count / 2,
                   "empty worker did not refill from global first");
         }
         if (id == global_count) {

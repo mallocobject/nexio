@@ -37,13 +37,10 @@ template <typename T>
 using WhenAnyAlternative = std::conditional_t<std::is_void_v<WhenAnyValue<T>>,
                                               std::monostate,
                                               WhenAnyValue<T>>;
-} // namespace detail
 
 template <typename... Ts>
-using WhenAnyResult =
-    util::Expected<std::variant<detail::WhenAnyAlternative<Ts>...>>;
+using WhenAnyResult = util::Expected<std::variant<WhenAnyAlternative<Ts>...>>;
 
-namespace detail {
 template <typename... Ts>
 class WhenAnyAwaiter {
     using Tasks = std::tuple<Task<Ts>...>;
@@ -98,7 +95,7 @@ class WhenAnyAwaiter {
 
     template <std::size_t... Is>
     bool defer_children(std::index_sequence<Is...>) noexcept {
-        auto &scheduler = Loop::current().scheduler_;
+        auto &scheduler = current_scheduler();
         if ((defer_branch<Is>(scheduler) && ...)) {
             return true;
         }
@@ -139,7 +136,7 @@ class WhenAnyAwaiter {
         }
         // 递减后只有最后一个分支能继续访问 scope。
         if (scope.remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            Loop::current().scheduler_.wake(*scope.parent_);
+            current_scheduler().wake(*scope.parent_);
         }
         return {};
     }

@@ -54,7 +54,7 @@ struct Probe {
     bool await_suspend(std::coroutine_handle<Task<>::promise_type> caller) {
         check(child.await_suspend(caller), "child did not suspend");
         fill(capacity);
-        check(async::detail::GlobalQueue::shared().empty(),
+        check(async::detail::Coordinator::shared().global().empty(),
               "child published before parent suspension");
         return true;
     }
@@ -177,7 +177,7 @@ void test_initial_task() {
 
     auto global = append_digit(order, 3).frame;
     global->completion = complete;
-    async::detail::GlobalQueue::shared().push_back(*global.release());
+    async::detail::Coordinator::shared().global().push_back(*global.release());
     check(scheduler.run_ready(owner) && order == 123 && !scheduler.has_ready(),
           "previous drive's tick displaced the entry");
 }

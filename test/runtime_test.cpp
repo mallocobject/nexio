@@ -59,7 +59,7 @@ void test_restart() {
         check(result && token.stop_requested(), "entry did not stop workers");
         check(Loop::current().empty() && !Loop::current().is_running(),
               "caller loop still busy");
-        check(async::detail::WorkerRegistry::shared().size() == 0,
+        check(async::detail::Coordinator::shared().workers().size() == 0,
               "worker still registered after run");
     }
 }
@@ -207,7 +207,7 @@ void test_exceptions() {
         check(false, "lost exception after migration");
     } catch (const EntryError &e) {
         check(e.worker != handoff.owner && token.stop_requested() &&
-                  async::detail::WorkerRegistry::shared().size() == 0 &&
+                  async::detail::Coordinator::shared().workers().size() == 0 &&
                   Loop::current().empty() && !Loop::current().is_running(),
               "exception propagated before worker cleanup");
     }
@@ -263,7 +263,7 @@ void test_errors() {
         check(!overflowed &&
                   overflowed.error() == make_error_code(Error::Timeout),
               "lost failure after global queue overflow");
-        check(async::detail::GlobalQueue::shared().empty() &&
+        check(async::detail::Coordinator::shared().global().empty() &&
                   destroyed.load(std::memory_order_relaxed) ==
                       async::detail::LocalQueue::capacity &&
                   (workers > 1 || ran.load(std::memory_order_relaxed) == 0) &&
