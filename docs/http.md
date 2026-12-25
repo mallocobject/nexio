@@ -1,5 +1,7 @@
 # HTTP 层
 
+> 导航：[首页](../README.md) · [Async](./async.md) · [TCP](./tcp.md) · [Net](./net.md) · **HTTP** · [Util](./util.md) · [Benchmark](./benchmark.md)
+
 `nexio::http` 是构建在 `nexio::net` 与 `nexio::async` 之上的 HTTP/1.1 服务端层，提供链式单例 `http::Server`、增量状态机解析器、基数树路由、普通/文件响应以及基于 `Transfer-Encoding: chunked` 的流式 SSE 推送。
 
 ```cpp
@@ -51,12 +53,12 @@ int main() {
   - `handler` 签名为 `async::Task<util::Expected<http::Response>>(const http::Request &)`。
   - 同方法、同路径重复注册允许覆盖；非法路由、参数名冲突或空 `handler` 会记录到 `sticky_error_`（仅保留首个错误，后续链式调用自动跳过）并由 `start()` 统一返回 `Error::InvalidRoute`。
 - **网络与运行配置**（继承自 `net::Server`）：
-  - `listen(port)` / `listen(ip, port)` / `listen(tcp::Address)`：配置监听地址（解析失败返回 `Error::InvalidAddress`）。
+  - `listen(port)` / `listen(ip, port)` / `listen(tcp::Address)`：配置监听地址（**`listen(port)` 默认绑定回环 `127.0.0.1:port`**，跨机访问请用 `listen("0.0.0.0", port)`；解析失败返回 `Error::InvalidAddress`）。
   - `loop(worker_count = 1)`：配置 `Runtime` 的 Worker 线程数。
   - `timeout(duration)`：配置连接空闲等待下一条请求的超时；触发后返回 `408 Request Timeout` 并关闭连接（进入具体 `handler` 执行期间不受此空闲超时影响）。
   - `set_max_num_connections(n)` / `on_accept(cb)`：限制并发连接数与接入钩子。
-- **连接生命周期**：
-  - 按 `req.keep_alive` 复用连接（HTTP/1.1 默认保活，携带 `Connection: close` 时关闭；HTTP/1.0 仅在显式携带 `Connection: keep-alive` 时保活）。
+- **连接生命周期与管道化（Pipelining）**：
+  - 按 `req.keep_alive` 复用连接（HTTP/1.1 默认保活，携带 `Connection: close` 时关闭；HTTP/1.0 仅在显式携带 `Connection: keep-alive` 时保活）；单次读取到 `read_buf` 的连续多条请求会循环增量解析并按序派发。
   - 解析失败返回 `400 Bad Request` 并关闭；路由处理返回错误码返回 `500 Internal Server Error` 并关闭；未命中路由返回 `404 Not Found`。
 
 ### `Request` 与路由匹配
@@ -81,7 +83,7 @@ int main() {
 
 - `with_status(code)`：设置状态码并映射对应的静态 `std::string_view` 状态描述（默认 `404`）。
 - `with_header(key, value)` / `content_type(type)` / `keep_alive(on)`：设置响应头。
-  - **注意**：不要手动通过 `with_header` 设置 `content-length` 或 `transfer-encoding`，这两个字段由 `to_head_string()` 按响应类型自动生成并保证互斥（符合 RFC 9112 §6.3）。
+  - **注意**：不要手动通过 `with_header` 设置 `content-length` 或 `transfer-encoding`，这两个字段由 `to_head_string()` 按响应类型与状态码自动生成并保证互斥（`Stream` 输出 `transfer-encoding: chunked`；非流式响应在 `status >= 200` 且非 `204` / `304` 时输出 `content-length`，`1xx` / `204` / `304` 自动省略，符合 RFC 9110 §8.6 与 RFC 9112 §6.3）。
 - 三种响应体模式（相互切换或调用 `clear()` 时会自动清理其他模式的残留状态）：
   - `with_body(entity)`：`ResponseType::Body`，发送时由 `Sender` 合并响应头与 `body` 通过 `Stream::write_many`（`writev`）一次性写出，自动输出 `content-length`。
   - `with_file(filepath)`：`ResponseType::File`，根据扩展名推断 MIME 类型；发送时自动将状态码设为 `200` 并通过 `::sendfile` 零拷贝传输，打开失败自动回退为 `404` / `403` / `503` / `500` HTML 响应。
@@ -200,4 +202,7 @@ void register_chat_route() {
 ## 相关文档
 
 - [async.md](./async.md)：Async 层协程、调度器、`co_awaits` 与取消机制说明。
-- [benchmark.md](./benchmark.md)：固定响应压测说明。
+- [tcp.md](./tcp.md)：TCP 层 `Address`、`Socket` 与 `Buffer` 说明。
+- [net.md](./net.md)：Net 层双 fd 异步 `Stream` 与 `Server` 基类说明。
+- [util.md](./util.md)：Util 基础层异步日志、`Expected`/`Error` 与 `FieldMap` 说明。
+- [benchmark.md](./benchmark.md)：性能压测结果与固定响应基准说明。
