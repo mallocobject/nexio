@@ -19,7 +19,6 @@ add_library(nexio INTERFACE)
 add_library(nexio::nexio ALIAS nexio)
 
 target_compile_features(nexio INTERFACE cxx_std_23)
-target_link_libraries(nexio INTERFACE Threads::Threads)
 
 target_include_directories(nexio INTERFACE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"

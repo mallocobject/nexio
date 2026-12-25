@@ -15,12 +15,12 @@
     <img src="https://img.shields.io/badge/Build-CMake%20%7C%20Ninja-blueviolet.svg" alt="CMake">
   </p>
 
-  <p align="center"><b>Nexio — 基于 C++23 Coroutine 与 Linux epoll 的 Header-Only 多线程异步运行时框架</b></p>
+  <p align="center"><b>Nexio — 基于现代 C++ 的多线程异步运行时框架</b></p>
 </div>
 
 ---
 
-**Nexio** 是一个面向 Linux 的零外部依赖、Header-Only C++23 异步运行时与网络框架。项目以 **`nexio::async` 非对称协程工作窃取调度与 `epoll` 事件驱动** 为核心，自底向上构建了基础并发工具层（`nexio::util`）、非阻塞传输层（`nexio::tcp` / `nexio::net`）以及开箱即用的 HTTP/1.1 与 SSE 流式服务端（`nexio::http`）。
+**Nexio** 是一个面向 Linux 的零外部依赖、Header-Only C++23 异步运行时框架。项目以 **`nexio::async` 非对称协程工作窃取调度与 `epoll` 事件驱动** 为核心，自底向上构建了基础并发工具层（`nexio::util`）、非阻塞传输层（`nexio::tcp` / `nexio::net`）以及开箱即用的 HTTP/1.1 与 SSE 流式服务端（`nexio::http`）。
 
 ## 架构分层
 
@@ -46,7 +46,6 @@
 ## 核心特性
 
 - **单向解耦的多线程工作窃取运行时**（详见 [docs/async.md](docs/async.md)）：
-  - **清晰职责边界**：`Loop` 作为唯一中介编排互不依赖的 `Reactor` 与 `Scheduler`；跨线程状态统一收敛于 `Coordinator` 聚合根，`Idle` 休眠状态机经 16 字节值类型 `Waker` 与底层 `eventfd` 解耦。
   - **三层就绪队列与预算控制**：LIFO 接续槽 `run_next_` + 缓存行对齐的 256 槽无锁环形 `LocalQueue` + 侵入式批量 `GlobalQueue`，配合每轮 `256` 调度预算与全局周期抽查兼顾缓存局部性与公平性。
   - **无竞态挂起与防惊群唤醒**：子任务经 `defer_child` 暂存至父协程进入 `Waiting` 态后再统一发布，根除跨线程提前销毁父帧的竞态；通过 `ParkGuard` 的 `seq_cst` 对称屏障、搜索者比例限流（`< 50%`）与接力唤醒消除丢唤醒和惊群效应。
 - **`co_awaits` 零异常错误短路**（详见 [docs/async.md](docs/async.md) 与 [docs/util.md](docs/util.md)）：
@@ -57,12 +56,18 @@
 
 ## 性能表现
 
-测试环境：80 核 Xeon Silver 4316（Ubuntu 24.04 / Linux 6.8，`g++-14 -O3 -DNDEBUG`），服务端隔离绑定 8 核运行完整 HTTP/1.1 协议栈（`loop(8)`），`wrk -t12 -c400 -d30s` 隔离绑定 12 核压测（详见 [docs/benchmark.md](docs/benchmark.md)）：
+测试环境：80 核 Xeon Silver 4316（Ubuntu 24.04 / Linux 6.8，`g++-14 -O3 -DNDEBUG`），同 Socket 20 个独立物理核隔离（无超线程兄弟核共享）——服务端 8 核运行完整 HTTP/1.1 解析与路由，`wrk -t12 -c400 -d30s` 绑定另外 12 核，统一返回 `200 OK` + `Hello, World!`（完整延迟分位、CPU 分布与 fd 监控详见 [docs/benchmark.md](docs/benchmark.md)）：
 
-| 场景 | 吞吐量 (req/s) | 延迟 (Avg / P50 / P99) | 8 Worker CPU 利用率 | 峰值 `VmRSS` | 错误 / 压测后 fd |
-| --- | ---: | --- | --- | ---: | --- |
-| **长连接 (`keep-alive`)** | **504,029** | `835us / 676us / 4.29ms` | `94.7% – 96.6%` | 9.5 MiB | 全 0 / 归回基线 |
-| **短连接 (`close`)** | **59,094** | `3.55ms / 2.81ms / 17.32ms` | `39.3% – 40.7%` | 18.8 MiB | 全 0 / 归回基线 |
+| 框架 | 架构 / 并发模型 | 长连接 QPS（P99 / `VmHWM`） | 短连接 QPS（P99 / `VmHWM`） |
+| --- | --- | --- | --- |
+| **Nexio** | C++20 协程 (`epoll`) + 工作窃取 | **671,266** (`1.31ms` / **`7.7 MiB`**) | **104,830** (**`7.55ms`** / `16.3 MiB`) |
+| **[Drogon](https://github.com/drogonframework/drogon)** v1.9.14 | C++20 (`trantor` `epoll` 回调) | **746,403** (`1.23ms` / `14.8 MiB`) | 90,884 (`20.63ms` / `3.05 GiB`¹) |
+| **[Hical](https://github.com/Hical61/Hical)** v2.7.3 | C++20 协程 (Boost.Asio + `SO_REUSEPORT`) | 628,576 (`5.19ms` / `13.3 MiB`) | **128,592** (`17.39ms` / **`12.1 MiB`**) |
+| **[Crow](https://github.com/CrowCpp/Crow)** v1.3.4 | C++17 (Standalone Asio `epoll`) | 453,045 (`1.38ms` / `6.8 MiB`) | `129,109`² (`4.52ms` / `6.5 MiB`) |
+| **[Oat++](https://github.com/oatpp/oatpp)** v1.4.0 | C++17 Async API (`Executor(5,2,1)` `epoll`) | 373,138 (`1.65ms` / `11.0 MiB`) | 47,233 (`16.96ms` / `19.0 MiB`) |
+
+> 口径说明：各基线均按官方推荐 Release 高性能配置关闭热路径日志（Hical 关闭内存统计并设 `setIdleTimeout(0)`，Oat++ 使用 Async API 并启用 `OATPP_DISABLE_ENV_OBJECT_COUNTERS`）。  
+> ¹ Drogon 短连接完成 273 万次建连后 `VmRSS` 涨至 `3.05 GiB` 且静置未回落（0 错误）；² Crow 短连接几乎每次请求均触发 1 次 `wrk` socket read 异常（`read: 3,878,787`），其余各组均为 **0 错误**且压测后 fd 完整归回基线。Nexio 在长连接下领先 Hical/Crow/Oat++ 且 8 核极差仅 `0.7%`，在 0 错误短连接组中 P99 延迟最低（`7.55ms`）并反超 Drogon 吞吐 **+15.3%**。
 
 ---
 
