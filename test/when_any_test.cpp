@@ -292,19 +292,6 @@ nexio::async::Task<> test_partial_submission() {
           "when_any did not report a failure before submitting any branch");
 }
 
-nexio::async::Task<> test_await_empty_task() {
-    const auto result =
-        co_await nexio::async::Task<nexio::util::Expected<int>>{};
-    check(!result && result.error() == nexio::util::make_error_code(
-                                           nexio::util::Error::EmptyTask),
-          "awaiting an empty fallible task did not return its error");
-
-    const auto empty = co_await nexio::async::Task<>{};
-    check(!empty && empty.error() == nexio::util::make_error_code(
-                                         nexio::util::Error::EmptyTask),
-          "awaiting an empty Task<> did not return EmptyTask");
-}
-
 nexio::async::Task<> observe_parent_stop(bool &observed) {
     bool first_destroyed = false;
     bool second_destroyed = false;
@@ -353,8 +340,6 @@ int main() {
     check(!empty && empty.error() == nexio::util::make_error_code(
                                          nexio::util::Error::EmptyTask),
           "spawn did not report an empty task");
-    const auto submitted = nexio::async::spawn(test_await_empty_task());
-    check(submitted.has_value(), "spawn failed");
     check(nexio::async::spawn(test_immediate_winner()).has_value(),
           "spawn failed");
     check(nexio::async::spawn(test_winner_failure()).has_value(),

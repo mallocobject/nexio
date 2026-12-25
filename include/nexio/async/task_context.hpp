@@ -15,10 +15,6 @@ inline constexpr bool is_expected_result = false;
 template <typename T>
 inline constexpr bool is_expected_result<util::Expected<T>> = true;
 
-template <typename T>
-using TaskResult =
-    std::conditional_t<is_expected_result<T>, T, util::Expected<T>>;
-
 // complete 移动整个结果，when_any 还会单独移动成功值。
 template <typename T>
 concept NothrowValue =
@@ -53,6 +49,7 @@ struct TaskPromiseBase {
     TaskCompletion completion{};
     std::exception_ptr exception;
     TaskState state{TaskState::Initial};
+    bool skip_on_stop{true};
 
     bool started() const noexcept {
         return state != TaskState::Initial;

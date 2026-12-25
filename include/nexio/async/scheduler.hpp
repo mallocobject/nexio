@@ -219,8 +219,9 @@ class Scheduler : util::noncopyable {
     }
 
     util::Expected<> run_task(TaskPromiseBase &task) {
-        // 已启动的任务需恢复以处理取消。
-        if (task.started() || !task.token.stop_requested()) {
+        // 已启动或需构造裸返回值的任务需进入协程体处理取消。
+        if (task.started() || !task.skip_on_stop ||
+            !task.token.stop_requested()) {
             task.state = TaskState::Running;
             task.handle.resume();
             if (!task.handle.done() &&

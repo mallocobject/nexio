@@ -59,7 +59,7 @@ struct SocketPair {
     }
 };
 
-nexio::async::Task<int> mark_started(bool &started) {
+nexio::async::Task<nexio::util::Expected<int>> mark_started(bool &started) {
     started = true;
     co_return 42;
 }
@@ -126,7 +126,7 @@ void test_large_first_ready_batch(async::detail::Loop &loop) {
     }
 }
 
-async::Task<> await_queued_child(
+async::Task<nexio::util::Expected<>> await_queued_child(
     bool &started,
     bool &skipped,
     std::size_t depth = async::detail::Scheduler::run_next_limit) {
@@ -134,9 +134,10 @@ async::Task<> await_queued_child(
     // runs.
     if (depth) {
         co_awaits await_queued_child(started, skipped, depth - 1);
-        co_return;
+        co_return {};
     }
     skipped = cancelled(co_await mark_started(started));
+    co_return {};
 }
 
 async::Task<> check_scope_token(std::stop_token expected, bool &observed) {
@@ -147,7 +148,7 @@ async::Task<> check_scope_token(std::stop_token expected, bool &observed) {
 async::Task<> nested_wait(bool &observed) {
     const auto token = co_await async::current_stop_token();
     check(token.stop_possible(), "missing when_any scope");
-    co_awaits check_scope_token(token, observed);
+    co_await check_scope_token(token, observed);
 }
 
 void test_external_stop(async::detail::Loop &loop) {
@@ -265,7 +266,7 @@ async::Task<> send_byte(int fd, SignalState &state) {
 }
 
 async::Task<> signal_reader(int fd, SignalState &state) {
-    co_awaits send_byte(fd, state);
+    co_await send_byte(fd, state);
     state = SignalState::Won;
 }
 

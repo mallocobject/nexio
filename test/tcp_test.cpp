@@ -195,7 +195,7 @@ nexio::async::Task<> exchange_data(int client, int server) {
                       client, request.data(), request.size()),
                   "async TCP request write") == request.size(),
           "incomplete TCP request write");
-    co_awaits receive(server, request);
+    co_await receive(server, request);
 
     require(Socket{}.shutdown(client), "shutdown(SHUT_WR)");
     char byte{};
@@ -206,7 +206,7 @@ nexio::async::Task<> exchange_data(int client, int server) {
                       server, response.data(), response.size()),
                   "async TCP response write") == response.size(),
           "incomplete TCP response write");
-    co_awaits receive(client, response);
+    co_await receive(client, response);
 }
 
 void test_loopback() {

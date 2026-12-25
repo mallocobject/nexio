@@ -53,13 +53,13 @@ void test_global_interval(Loop &loop) {
 async::Task<>
 parent(std::size_t &started, std::size_t &children, std::size_t &finished) {
     ++started;
-    co_awaits increment(children);
+    co_await increment(children);
     ++finished;
 }
 
 async::Task<> chain(std::vector<std::size_t> &order) {
     for (std::size_t i = 1; i <= 10; ++i) {
-        co_awaits record(i, order);
+        co_await record(i, order);
     }
 }
 
@@ -100,7 +100,7 @@ void test_budget(Loop &loop) {
           "lost tasks across rounds");
 }
 
-async::Task<int> fail() {
+async::Task<nexio::util::Expected<int>> fail() {
     co_return nexio::util::Unexpected{
         std::make_error_code(std::errc::permission_denied)};
 }
@@ -222,7 +222,7 @@ async::Task<int> child_value() {
 
 async::Task<> mark_once(std::atomic<unsigned> &seen) {
     const auto value = co_await child_value();
-    check(value && *value == 42, "lost child result across loops");
+    check(value == 42, "lost child result across loops");
     check(seen.fetch_add(1, std::memory_order_relaxed) == 0,
           "duplicate execution across loops");
     co_return;

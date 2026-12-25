@@ -56,24 +56,33 @@ int main() {
 
 ### `Task<T>` 与 `co_awaits` 错误短路机制
 
-`Task<T>` 是惰性启动、仅可移动的协程任务：
+`Task<T>` 是惰性启动、仅可移动的协程任务，保持传入的 `T` 原样作为 `co_await` 结果类型：
 
-- **统一等待结果**：`co_await Task<T>` 与 `co_await Task<util::Expected<T>>` 均返回 `util::Expected<T>`（`Task<>` 返回 `util::Expected<>`）。
-- **类型约束**：`T`（以及 `Expected<T>` 内部的 `T`）必须为 `void` 或满足 `std::is_nothrow_move_constructible_v`，因为完成回调与 `when_any` 会无异常地移动结果。协程体内部抛出的异常不受此限制，会沿 `co_await` 链向父协程重抛。
+- **正交等待结果**：
+  - `co_await Task<T>` 原样返回 **`T`**（例如 `Task<>` 返回 `void`，`Task<int>` 直接返回 `int`，不可失败）；
+  - `co_await Task<util::Expected<T>>` 返回 **`util::Expected<T>`**（显式表达可失败/可取消协程）。
+- **前置契约与类型约束**：
+  - 对默认构造或已移走的空 `Task` 执行 `co_await` 属于前置条件违约（触发 `NEXIO_ASSERT`；而同步接口 `spawn(Task{})`、`Runtime::run(Task{})` 与 `when_any(Task{})` 仍返回 `Error::EmptyTask`）。
+  - `T`（以及 `Expected<T>` 内部的 `T`）必须为 `void` 或满足 `std::is_nothrow_move_constructible_v`，因为完成回调与 `when_any` 会无异常地移动结果。协程体内部抛出的异常不受此限制，会沿 `co_await` 链向父协程重抛。
+- **取消传递与返回契约（`skip_on_stop`）**：
+  - 所有被 `co_await` 的子协程均自动继承父协程的 `std::stop_token`；
+  - 若子协程为 `Task<util::Expected<U>>` 且在排队尚未首次恢复时收到取消信号，调度器直接跳过执行并填入 `Unexpected{Error::Cancelled}`；
+  - 若子协程为不可失败的裸 `Task<T>`，调度器仍会进入协程体以确保构造出合法的 `T`（协程内部若调用 `sleep_for` / `read` 等原语，仍会因继承了 `stop_token` 零阻塞立即收到 `Error::Cancelled`）。
 
 #### 双重 `co_await`（`co_awaits`）短路原理
 
-`TaskPromise::await_transform` 对 `util::Expected<T>` 做了专门适配（`ExpectedAwaiter`），实现了类似 Rust `?` 运算符的错误码短路传播：
+`TaskPromise<T>::await_transform` 仅在当前协程返回类型为 **`Task<util::Expected<...>>`** 时启用 `ExpectedAwaiter` 错误短路（在普通 `Task<void>` 或 `Task<T>` 内对 `Expected` 使用 `co_await` / `co_awaits` 会在编译期由 `static_assert` 直接拦截），实现了类似 Rust `?` 运算符的零异常错误传播：
 
 - **成功路径（零挂起）**：`Expected` 有值时 `await_ready()` 返回 `true`，不触发挂起，直接解包为内部值（右值转发移动，支持只移类型；左值 `Expected<T>&` 保留引用语义；`Expected<>` 返回 `void`）。
 - **失败路径（自动短路 + RAII 清理）**：`Expected` 含错误码时 `await_suspend()` 将该错误码直接写入当前协程的返回槽并标记 `TaskState::ShortCircuited`，调度器不再恢复该协程，立即销毁当前协程帧（按逆序析构所有已构造的局部 RAII 对象）并把同一错误码返回给父协程。
 - **普通 vs 双重**：
-  - 对**同步返回 `util::Expected<T>`** 的函数，写 **`co_await`** 即可解包/短路；
-  - 对**异步操作**（`Task<T>`、`sleep_for`、`FdAwaiter`、`when_any` 等，其 `co_await` 结果本身是 `util::Expected<T>`），第一次 `co_await` 等待异步完成得到 `Expected`，第二次 `co_await` 对该 `Expected` 解包或短路。`task.hpp` 为此提供宏 `#define co_awaits co_await co_await`。
+  - 对**不可失败协程 `Task<T>`**，写单重 **`co_await`** 直接得到 `T`；
+  - 对**同步返回 `util::Expected<T>`** 的函数（仅限在 `Task<Expected<...>>` 内），写单重 **`co_await`** 即可解包或短路；
+  - 对**异步可失败操作**（`Task<util::Expected<T>>`、`sleep_for`、`FdAwaiter`、`when_any` 等，其 `co_await` 结果本身是 `util::Expected<T>`），第一次 `co_await` 等待异步完成得到 `Expected`，第二次 `co_await` 对该 `Expected` 解包或短路。`task.hpp` 为此提供宏 `#define co_awaits co_await co_await`。
 
 #### 用法示例
 
-**1. 普通 `co_await`：短路同步 `Expected` 调用**
+**1. 普通 `co_await`：等待不可失败协程或短路同步 `Expected` 调用**
 
 ```cpp
 #include <nexio/nexio.hpp>
@@ -83,7 +92,12 @@ int main() {
 
 using namespace nexio;
 
-async::Task<util::Expected<>> prepare_listener(std::uint16_t port) {
+async::Task<std::uint16_t> default_port() {
+    co_return 8081;
+}
+
+async::Task<util::Expected<>> prepare_listener() {
+    const auto port = co_await default_port(); // 单重 co_await 直接得 uint16_t
     util::UniqueFd listener{co_await tcp::Socket::socket()};
     co_await tcp::Socket::set_reuse_addr(listener);
     co_await tcp::Socket::bind(listener, tcp::Address{port});
@@ -92,7 +106,7 @@ async::Task<util::Expected<>> prepare_listener(std::uint16_t port) {
 }
 ```
 
-**2. 双重 `co_awaits`：串联异步任务、I/O 与只移返回值**
+**2. 双重 `co_awaits`：串联可失败异步任务、I/O 与只移返回值**
 
 ```cpp
 #include <nexio/nexio.hpp>
@@ -103,12 +117,12 @@ async::Task<util::Expected<>> prepare_listener(std::uint16_t port) {
 using namespace nexio;
 using namespace std::chrono_literals;
 
-async::Task<std::unique_ptr<int>> load_value() {
+async::Task<util::Expected<std::unique_ptr<int>>> load_value() {
     co_awaits async::sleep_for(10ms); // 收到取消时直接短路返回 Error::Cancelled
     co_return std::make_unique<int>(42);
 }
 
-async::Task<int> pipeline() {
+async::Task<util::Expected<int>> pipeline() {
     // 第一重 co_await 等待 load_value() 完成，第二重解包出 std::unique_ptr<int>
     // 若下层失败或取消，此处直接向上传播原错误码，后续语句不再执行
     auto ptr = co_awaits load_value();
@@ -141,12 +155,12 @@ read_within(int fd, void *buf, std::size_t len, std::chrono::milliseconds timeou
 }
 ```
 
-**4. 在错误边界处回退为单重 `co_await` 自行处理**
+**4. 在 `Task<>` 错误边界处用单重 `co_await` 消化错误（编译期防误短路）**
 
 ```cpp
 async::Task<> handle_client(int fd) {
     char buf[1024];
-    // 不希望把连接错误继续向上短路时，用单重 co_await 拿到 Expected 显式处理
+    // Task<> 内禁止使用 co_awaits（编译期拦截），必须用单重 co_await 显式处理 Expected
     auto got = co_await async::read(fd, buf, sizeof(buf));
     if (!got || *got == 0) {
         co_return;
@@ -157,9 +171,9 @@ async::Task<> handle_client(int fd) {
 
 #### 注意事项
 
-- **仅作用于返回 `util::Expected` 的表达式**：自定义 `Awaitable` 若 `await_resume()` 不返回 `util::Expected`，不能使用 `co_awaits`。
+- **仅在 `Task<util::Expected<...>>` 内可用 `co_awaits`**：且被等待表达式的 `await_resume()` 必须返回 `util::Expected`。
 - **左值引用语义**：对具名左值 `Expected<T> x` 执行 `auto &ref = co_await x;` 会返回内部对象的引用而不发生拷贝或移动。
-- **独立 `spawn` 根任务慎用短路**：根任务经 `co_awaits` 短路出非 `Error::Cancelled` 错误会触发整个 `Runtime` 停机；连接级/后台任务边界应像示例 4 那样使用单重 `co_await` 消化错误。
+- **独立 `spawn` 根任务推荐声明为 `Task<>`**：`Task<>` 从编译期保证不会冒泡错误码；若显式 `spawn(Task<Expected<...>>)` 且返回非 `Error::Cancelled` 错误码，仍会触发 `Runtime` 停机。
 - **宏作用域**：`co_awaits` 是无前缀宏，请避免在业务代码中将其用作标识符。
 
 ### `spawn` 与 `current_stop_token`

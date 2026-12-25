@@ -271,7 +271,7 @@ void test_stop_idle_worker() {
 
 async::Task<> run_remote(std::size_t &completed, std::stop_source &stop) {
     auto *owner = &Loop::current();
-    co_awaits increment(completed);
+    co_await increment(completed);
     check(owner == &Loop::current(), "resumed parent on another loop");
     if (completed == LocalQueue::capacity / 2) {
         stop.request_stop();

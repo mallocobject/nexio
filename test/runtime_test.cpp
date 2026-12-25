@@ -39,7 +39,7 @@ Task<> mark(bool &called) {
     co_return;
 }
 
-Task<int> entry(std::thread::id owner, std::stop_token &token) {
+Task<Expected<int>> entry(std::thread::id owner, std::stop_token &token) {
     check(std::this_thread::get_id() == owner,
           "entry started on another worker");
     check(Loop::current().is_running(), "entry outside loop");
@@ -101,14 +101,15 @@ Task<Expected<>> fail(Error error = Error::Timeout) {
     co_return Unexpected{make_error_code(error)};
 }
 
-Task<> wait_for_failure(bool &cancelled) {
+Task<Expected<>> wait_for_failure(bool &cancelled) {
     auto token = co_await async::current_stop_token();
     co_await async::spawn(fail(), token);
     auto result = co_await async::sleep_for(1h);
     cancelled = !result && result.error() == make_error_code(Error::Cancelled);
+    co_return {};
 }
 
-Task<> consecutive_failures(bool &cancelled) {
+Task<Expected<>> consecutive_failures(bool &cancelled) {
     // Errors during cleanup must not replace the original timeout.
     for (auto error :
          {Error::Timeout, Error::BrokenPipe, Error::ConnectionReset}) {
@@ -116,6 +117,7 @@ Task<> consecutive_failures(bool &cancelled) {
     }
     auto result = co_await async::sleep_for(1h);
     cancelled = !result && result.error() == make_error_code(Error::Cancelled);
+    co_return {};
 }
 
 struct DestroyCounter {
@@ -141,8 +143,8 @@ Task<> hold_until_run(DestroyCounter, std::atomic<std::size_t> &ran) {
     co_return;
 }
 
-Task<> overflow_then_fail(std::atomic<std::size_t> &destroyed,
-                          std::atomic<std::size_t> &ran) {
+Task<Expected<>> overflow_then_fail(std::atomic<std::size_t> &destroyed,
+                                    std::atomic<std::size_t> &ran) {
     auto token = co_await async::current_stop_token();
     // Fill the local queue so fail() spills half of the tasks into GlobalQueue
     // and later runs when the local queue is empty.
@@ -151,6 +153,7 @@ Task<> overflow_then_fail(std::atomic<std::size_t> &destroyed,
                               token);
     }
     co_await async::spawn(fail(Error::Timeout));
+    co_return {};
 }
 
 Task<> throw_error() {
@@ -169,7 +172,7 @@ struct Handoff {
     std::latch release{1};
 };
 
-Task<> branch(Handoff &handoff) {
+Task<Expected<>> branch(Handoff &handoff) {
     handoff.both.arrive_and_wait();
     if (std::this_thread::get_id() == handoff.owner) {
         // Only the owner can run this task, after completing its branch.
@@ -177,13 +180,14 @@ Task<> branch(Handoff &handoff) {
     } else {
         handoff.release.wait();
     }
+    co_return {};
 }
 
 struct EntryError {
     std::thread::id worker;
 };
 
-Task<> throw_after_handoff(Handoff &handoff, std::stop_token &token) {
+Task<Expected<>> throw_after_handoff(Handoff &handoff, std::stop_token &token) {
     token = co_await async::current_stop_token();
     co_awaits async::when_any(branch(handoff), branch(handoff));
     throw EntryError{std::this_thread::get_id()};

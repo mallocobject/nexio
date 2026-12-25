@@ -45,25 +45,17 @@ nexio::async::Task<int> task3() {
 
 nexio::async::Task<int> task2() {
     auto result = co_await task3();
-    if (!result) {
-        co_return nexio::util::Unexpected{result.error()};
-    }
-    std::cout << "when happen error, need skip" << std::endl;
-    std::cout << *result << std::endl;
+    std::cout << result << std::endl;
 
-    co_return *result;
+    co_return result;
 }
 
 nexio::async::Task<nexio::util::Expected<>> task1() {
     auto task = task2();
-    auto exp = co_await std::move(task);
+    auto val = co_await std::move(task);
+    std::cout << val << std::endl;
 
-    auto _ = exp.transform_error([](std::error_code ec) {
-        nexio::util::LOG_ERROR("{}", ec.message());
-        return ec;
-    });
-
-    co_await nexio::async::sleep_for(2s);
+    (void)co_await nexio::async::sleep_for(2s);
 
     std::cout << "finish" << std::endl;
     co_return nexio::util::Expected<>{};
@@ -92,8 +84,8 @@ nexio::async::Task<> sleep_task2() {
 nexio::async::Task<> sleep_task1() {
     nexio::util::LOG_INFO("sleep_task1 begin");
     auto begin = std::chrono::high_resolution_clock::now();
-    co_awaits sleep_task2();
-    co_awaits sleep_task3();
+    co_await sleep_task2();
+    co_await sleep_task3();
     auto end = std::chrono::high_resolution_clock::now();
     auto delta_time =
         std::chrono::duration_cast<std::chrono::milliseconds>(end - begin);

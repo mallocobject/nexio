@@ -52,25 +52,21 @@ struct Probe {
     }
 
     bool await_suspend(std::coroutine_handle<Task<>::promise_type> caller) {
-        check(child.await_suspend(caller), "child did not suspend");
+        child.await_suspend(caller);
         fill(capacity);
         check(async::detail::Coordinator::shared().global().empty(),
               "child published before parent suspension");
         return true;
     }
 
-    auto await_resume() {
-        return child.await_resume();
+    void await_resume() {
+        child.await_resume();
     }
 };
 
 Task<> check_publication(bool &finished) {
-    auto empty = co_await Task<>{};
-    check(!empty && empty.error() == nexio::util::make_error_code(
-                                         nexio::util::Error::EmptyTask),
-          "empty child deferred");
     Probe probe;
-    co_awaits probe;
+    co_await probe;
     finished = true;
 }
 
@@ -196,7 +192,7 @@ Task<int> child(Trace &trace, std::stop_token token) {
 
 Task<> parent(Trace &trace, std::stop_token token) {
     const auto result = co_await child(trace, token);
-    check(result && *result == 42, "lost child result");
+    check(result == 42, "lost child result");
     trace.parent = std::this_thread::get_id();
 }
 
@@ -298,9 +294,10 @@ void test_when_any(Loop &loop, RaceMode mode) {
     check(race.resumed, "lost parent after concurrent completion");
 }
 
-Task<> wait_fd(int fd, std::thread::id &resumed) {
+Task<nexio::util::Expected<>> wait_fd(int fd, std::thread::id &resumed) {
     co_awaits async::FdAwaiter<async::FdEvent::Read>{fd};
     resumed = std::this_thread::get_id();
+    co_return {};
 }
 
 Task<> wait_timer(bool cancel, std::thread::id &resumed) {

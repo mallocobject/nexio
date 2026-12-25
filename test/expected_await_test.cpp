@@ -56,10 +56,8 @@ static_assert(!std::is_copy_assignable_v<Task<int>>);
 static_assert(std::movable<Task<>>);
 static_assert(std::movable<Task<int>>);
 
-static_assert(std::same_as<nexio::async::Task<int>::result_type,
-                           nexio::util::Expected<int>>);
-static_assert(
-    std::same_as<nexio::async::Task<>::result_type, nexio::util::Expected<>>);
+static_assert(std::same_as<nexio::async::Task<int>::result_type, int>);
+static_assert(std::same_as<nexio::async::Task<>::result_type, void>);
 static_assert(
     std::same_as<nexio::async::Task<nexio::util::Expected<int>>::result_type,
                  nexio::util::Expected<int>>);
@@ -100,18 +98,30 @@ nexio::async::Task<std::unique_ptr<int>> make_value() {
 }
 
 nexio::async::Task<int> await_child_value() {
-    auto value = co_awaits make_value();
+    auto value = co_await make_value();
     co_return *value;
 }
 
-nexio::async::Task<int> fail(BranchState &state, std::error_code error) {
+nexio::async::Task<nexio::util::Expected<std::unique_ptr<int>>>
+make_expected_value() {
+    co_return std::make_unique<int>(42);
+}
+
+nexio::async::Task<nexio::util::Expected<int>> await_expected_child_value() {
+    auto value = co_awaits make_expected_value();
+    co_return *value;
+}
+
+nexio::async::Task<nexio::util::Expected<int>> fail(BranchState &state,
+                                                    std::error_code error) {
     const FrameGuard guard{state.destroyed};
     co_await nexio::util::Expected<>{nexio::util::Unexpected{error}};
     state.continued = true;
     co_return 0;
 }
 
-nexio::async::Task<int> return_failure(std::error_code error) {
+nexio::async::Task<nexio::util::Expected<int>>
+return_failure(std::error_code error) {
     co_return nexio::util::Unexpected{error};
 }
 
@@ -122,7 +132,7 @@ nexio::async::Task<> throw_in_task(bool &destroyed) {
 }
 
 nexio::async::Task<int> forward_exception(bool &destroyed) {
-    co_awaits throw_in_task(destroyed);
+    co_await throw_in_task(destroyed);
     co_return 0;
 }
 
@@ -178,11 +188,13 @@ void test_detached_errors(nexio::async::detail::Loop &loop) {
           "failed task lost the rest of the ready queue");
 }
 
-nexio::async::Task<> forward_failure(BranchState &parent,
-                                     nexio::async::Task<int> child) {
+nexio::async::Task<nexio::util::Expected<>>
+forward_failure(BranchState &parent,
+                nexio::async::Task<nexio::util::Expected<int>> child) {
     const FrameGuard guard{parent.destroyed};
     (void)co_await co_await std::move(child);
     parent.continued = true;
+    co_return {};
 }
 
 nexio::async::Task<nexio::util::Expected<>>
@@ -193,9 +205,50 @@ wait_indefinitely(BranchState &state) {
     co_return nexio::util::Expected<>{};
 }
 
+struct NonDefaultValue {
+    int code;
+    explicit NonDefaultValue(int code) : code(code) {
+    }
+};
+
+nexio::async::Task<NonDefaultValue>
+infallible_under_stop(bool &inner_cancelled) {
+    const auto sleep_res = co_await nexio::async::sleep_for(1h);
+    inner_cancelled =
+        !sleep_res && sleep_res.error() == nexio::util::make_error_code(
+                                               nexio::util::Error::Cancelled);
+    co_return NonDefaultValue{77};
+}
+
+nexio::async::Task<> await_queued_infallible(
+    bool &inner_cancelled,
+    int &observed_code,
+    std::size_t depth = nexio::async::detail::Scheduler::run_next_limit) {
+    if (depth) {
+        co_await await_queued_infallible(
+            inner_cancelled, observed_code, depth - 1);
+        co_return;
+    }
+    const auto val = co_await infallible_under_stop(inner_cancelled);
+    observed_code = val.code;
+}
+
 nexio::async::Task<> test_short_circuit() {
-    const auto value = co_await await_child_value();
+    const int plain_value = co_await await_child_value();
+    check(plain_value == 42, "single co_await lost an infallible result");
+
+    const auto value = co_await await_expected_child_value();
     check(value && *value == 42, "double co_await lost a move-only result");
+
+    bool inner_cancelled = false;
+    int observed_code = 0;
+    const auto infallible_race = co_await nexio::async::when_any(
+        await_queued_infallible(inner_cancelled, observed_code),
+        nexio::async::sleep_for(0ns));
+    check(
+        infallible_race && infallible_race->index() == 1 && inner_cancelled &&
+            observed_code == 77,
+        "queued infallible child failed to construct value or lost stop_token");
 
     const auto error = std::make_error_code(std::errc::permission_denied);
     BranchState ordinary_return;

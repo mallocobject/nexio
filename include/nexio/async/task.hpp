@@ -30,23 +30,33 @@ class WhenAnyAwaiter;
 
 template <typename T>
 struct TaskReturn {
-    std::optional<TaskResult<T>> value_;
+    std::optional<T> value_;
 
-    template <typename U = TaskResult<T>>
-        requires std::is_constructible_v<TaskResult<T>, U>
+    template <typename U = T>
+        requires std::is_constructible_v<T, U>
     void return_value(U &&value) {
         value_.emplace(std::forward<U>(value));
+    }
+
+    T &result() noexcept {
+        NEXIO_ASSERT(value_.has_value(), "task completed without a result");
+        return *value_;
     }
 };
 
 template <>
 struct TaskReturn<void> {
-    std::optional<util::Expected<>> value_;
-
-    void return_void() noexcept {
-        value_.emplace();
+    void return_void() const noexcept {
     }
 };
+
+template <typename T>
+struct TaskAwaiterStorage {
+    std::optional<T> result_;
+};
+
+template <>
+struct TaskAwaiterStorage<void> {};
 
 template <typename T>
 struct TaskPromise final : TaskPromiseBase, TaskReturn<T> {
@@ -57,15 +67,12 @@ struct TaskPromise final : TaskPromiseBase, TaskReturn<T> {
         return Task<T>{*this};
     }
 
-    TaskResult<T> &result() noexcept {
-        NEXIO_ASSERT(this->value_.has_value(),
-                     "task completed without a result");
-        return *this->value_;
-    }
-
     template <typename Awaitable>
     decltype(auto) await_transform(Awaitable &&awaitable) noexcept {
         if constexpr (is_expected_result<std::remove_cvref_t<Awaitable>>) {
+            NEXIO_ASSERT(is_expected_result<T>,
+                         "co_await/co_awaits on util::Expected requires "
+                         "Task<util::Expected<...>>");
             return ExpectedAwaiter<Awaitable>{
                 std::forward<Awaitable>(awaitable)};
         } else {
@@ -85,7 +92,9 @@ struct TaskPromise final : TaskPromiseBase, TaskReturn<T> {
         void await_suspend(
             std::coroutine_handle<TaskPromise> caller) const noexcept {
             auto &promise = caller.promise();
-            promise.value_.emplace(util::Unexpected{result.error()});
+            if constexpr (is_expected_result<T>) {
+                promise.value_.emplace(util::Unexpected{result.error()});
+            }
             NEXIO_ASSERT(promise.state == TaskState::Running,
                          "only a running task can short circuit");
             promise.state = TaskState::ShortCircuited;
@@ -96,18 +105,17 @@ struct TaskPromise final : TaskPromiseBase, TaskReturn<T> {
         }
     };
 };
-
 } // namespace detail
 
 template <detail::TaskValue T>
 class [[nodiscard]] Task {
   public:
     using promise_type = detail::TaskPromise<T>;
-    using result_type = detail::TaskResult<T>;
+    using result_type = T;
 
     Task() = default;
 
-    auto operator co_await() && {
+    auto operator co_await() && noexcept {
         return TaskAwaiter{std::move(frame_)};
     }
 
@@ -140,17 +148,21 @@ class [[nodiscard]] Task {
             *entry_exception = std::move(base.exception);
             return {};
         }
-        const auto &result = static_cast<promise_type &>(base).result();
-        if (!result &&
-            result.error() != util::make_error_code(util::Error::Cancelled)) {
-            return util::Unexpected{result.error()};
+        if constexpr (detail::is_expected_result<T>) {
+            const auto &result = static_cast<promise_type &>(base).result();
+            if (!result && result.error() !=
+                               util::make_error_code(util::Error::Cancelled)) {
+                return util::Unexpected{result.error()};
+            }
         }
         return {};
     }
 
-    struct TaskAwaiter {
+    struct TaskAwaiter : detail::TaskAwaiterStorage<T> {
         explicit TaskAwaiter(detail::CoroutineFrame frame) noexcept
             : frame_(std::move(frame)) {
+            NEXIO_ASSERT(static_cast<bool>(frame_),
+                         "cannot co_await an empty task");
         }
 
         bool await_ready() const noexcept {
@@ -158,24 +170,26 @@ class [[nodiscard]] Task {
         }
 
         template <typename P>
-        bool await_suspend(std::coroutine_handle<P> caller) noexcept {
+        void await_suspend(std::coroutine_handle<P> caller) noexcept {
             parent_ = &caller.promise();
+            if constexpr (!detail::is_expected_result<T>) {
+                frame_->skip_on_stop = false;
+            }
             auto &scheduler = detail::current_scheduler();
             const auto submitted = scheduler.defer_child(
                 std::move(frame_), parent_->token, {complete, this});
-            if (!submitted) [[unlikely]] {
-                result_.emplace(util::Unexpected{submitted.error()});
-                return false;
-            }
-            return true;
+            NEXIO_ASSERT(submitted.has_value(), "unexpected empty child frame");
         }
 
-        result_type await_resume() {
+        T await_resume() {
             if (exception_) [[unlikely]] {
                 std::rethrow_exception(exception_);
             }
-            NEXIO_ASSERT(result_.has_value(), "task resumed without a result");
-            return std::move(*result_);
+            if constexpr (!std::is_void_v<T>) {
+                NEXIO_ASSERT(this->result_.has_value(),
+                             "task resumed without a result");
+                return std::move(*this->result_);
+            }
         }
 
       private:
@@ -184,11 +198,16 @@ class [[nodiscard]] Task {
             auto &awaiter = *static_cast<TaskAwaiter *>(context);
             auto &promise = static_cast<promise_type &>(base);
             if (!promise.started()) {
-                awaiter.result_.emplace(util::Unexpected{
-                    util::make_error_code(util::Error::Cancelled)});
+                if constexpr (detail::is_expected_result<T>) {
+                    awaiter.result_.emplace(util::Unexpected{
+                        util::make_error_code(util::Error::Cancelled)});
+                } else {
+                    NEXIO_ASSERT(
+                        false, "infallible awaited task skipped before start");
+                }
             } else if (promise.exception) [[unlikely]] {
                 awaiter.exception_ = std::move(promise.exception);
-            } else {
+            } else if constexpr (!std::is_void_v<T>) {
                 awaiter.result_.emplace(std::move(promise.result()));
             }
 
@@ -199,7 +218,6 @@ class [[nodiscard]] Task {
 
         detail::CoroutineFrame frame_;
         detail::TaskPromiseBase *parent_{nullptr};
-        std::optional<result_type> result_;
         std::exception_ptr exception_;
     };
 

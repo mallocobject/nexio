@@ -31,7 +31,17 @@ auto as_task(A awaitable) -> Task<AwaitValue<A>> {
 }
 
 template <typename T>
-using WhenAnyValue = typename Task<T>::result_type::value_type;
+struct UnwrapExpected {
+    using type = T;
+};
+
+template <typename T>
+struct UnwrapExpected<util::Expected<T>> {
+    using type = T;
+};
+
+template <typename T>
+using WhenAnyValue = typename UnwrapExpected<T>::type;
 
 template <typename T>
 using WhenAnyAlternative = std::conditional_t<std::is_void_v<WhenAnyValue<T>>,
@@ -148,14 +158,22 @@ class WhenAnyAwaiter {
             return;
         }
         using T = std::tuple_element_t<I, std::tuple<Ts...>>;
-        auto &result = static_cast<TaskPromise<T> &>(base).result();
-        if (!result) {
-            result_.emplace(util::Unexpected{result.error()});
-        } else if constexpr (std::is_void_v<WhenAnyValue<T>>) {
+        if constexpr (std::is_void_v<T>) {
             result_.emplace(std::in_place, std::in_place_index<I>);
+        } else if constexpr (is_expected_result<T>) {
+            auto &result = static_cast<TaskPromise<T> &>(base).result();
+            if (!result) {
+                result_.emplace(util::Unexpected{result.error()});
+            } else if constexpr (std::is_void_v<WhenAnyValue<T>>) {
+                result_.emplace(std::in_place, std::in_place_index<I>);
+            } else {
+                result_.emplace(
+                    std::in_place, std::in_place_index<I>, std::move(*result));
+            }
         } else {
+            auto &result = static_cast<TaskPromise<T> &>(base).result();
             result_.emplace(
-                std::in_place, std::in_place_index<I>, std::move(*result));
+                std::in_place, std::in_place_index<I>, std::move(result));
         }
     }
 
