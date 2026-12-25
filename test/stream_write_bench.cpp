@@ -1,3 +1,4 @@
+#include "nexio/async/loop.hpp"
 #include "nexio/net/stream.hpp"
 #include "nexio/util/unique_fd.hpp"
 #include <cstddef>
@@ -51,7 +52,7 @@ int main() {
 
     constexpr std::size_t count = 10000;
     std::size_t completed = 0;
-    auto &loop = nexio::async::Loop::current();
+    auto &loop = nexio::async::detail::Loop::current();
     try {
         if (auto submitted =
                 nexio::async::spawn(write_messages(stream, count, completed));

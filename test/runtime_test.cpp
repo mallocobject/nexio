@@ -16,9 +16,9 @@
 
 namespace {
 namespace async = nexio::async;
-using async::Loop;
 using async::Runtime;
 using async::Task;
+using async::detail::Loop;
 using nexio::util::Error;
 using nexio::util::Expected;
 using nexio::util::Unexpected;
@@ -43,7 +43,7 @@ Task<int> entry(std::thread::id owner, std::stop_token &token) {
     check(std::this_thread::get_id() == owner,
           "entry started on another worker");
     check(Loop::current().is_running(), "entry outside loop");
-    token = co_await async::detail::CurrentStopToken{};
+    token = co_await async::current_stop_token();
     check(token.stop_possible() && !token.stop_requested(),
           "invalid entry token");
     co_awaits async::sleep_for(1ms);
@@ -102,7 +102,7 @@ Task<Expected<>> fail(Error error = Error::Timeout) {
 }
 
 Task<> wait_for_failure(bool &cancelled) {
-    auto token = co_await async::detail::CurrentStopToken{};
+    auto token = co_await async::current_stop_token();
     co_await async::spawn(fail(), token);
     auto result = co_await async::sleep_for(1h);
     cancelled = !result && result.error() == make_error_code(Error::Cancelled);
@@ -143,7 +143,7 @@ Task<> hold_until_run(DestroyCounter, std::atomic<std::size_t> &ran) {
 
 Task<> overflow_then_fail(std::atomic<std::size_t> &destroyed,
                           std::atomic<std::size_t> &ran) {
-    auto token = co_await async::detail::CurrentStopToken{};
+    auto token = co_await async::current_stop_token();
     // Fill the local queue so fail() spills half of the tasks into GlobalQueue
     // and later runs when the local queue is empty.
     for (std::size_t i = 0; i < async::detail::LocalQueue::capacity; ++i) {
@@ -184,7 +184,7 @@ struct EntryError {
 };
 
 Task<> throw_after_handoff(Handoff &handoff, std::stop_token &token) {
-    token = co_await async::detail::CurrentStopToken{};
+    token = co_await async::current_stop_token();
     co_awaits async::when_any(branch(handoff), branch(handoff));
     throw EntryError{std::this_thread::get_id()};
 }

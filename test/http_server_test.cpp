@@ -138,7 +138,7 @@ void test_router_path_normalization() {
         };
         auto spawned = nexio::async::spawn(task());
         check(static_cast<bool>(spawned), "spawn failed");
-        auto ran = nexio::async::Loop::current().run_until_idle();
+        auto ran = nexio::async::detail::Loop::current().run_until_idle();
         check(static_cast<bool>(ran), "loop run failed");
         check(static_cast<bool>(out), "dispatch returned error");
         return std::pair{std::move(req.url_path), std::move(out->body)};

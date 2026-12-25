@@ -81,7 +81,7 @@ class Runtime : util::noncopyable {
                 return;
             }
 
-            auto &loop = Loop::current();
+            auto &loop = detail::Loop::current();
             auto drive = [&] {
                 return detail::drive_loop(
                     loop, detail::RunMode::Resident, stop.get_token(), initial);
@@ -100,7 +100,7 @@ class Runtime : util::noncopyable {
 
       private:
         static util::Expected<> prepare_loop() {
-            auto &loop = Loop::current();
+            auto &loop = detail::Loop::current();
             if (!loop.empty()) {
                 return util::Unexpected{
                     util::make_error_code(util::Error::InvalidOperation)};

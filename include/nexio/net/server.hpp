@@ -1,8 +1,6 @@
 #pragma once
 
 #include "nexio/async/io.hpp"
-#include "nexio/async/loop.hpp"
-#include "nexio/async/poller.hpp"
 #include "nexio/async/runtime.hpp"
 #include "nexio/async/sleep.hpp"
 #include "nexio/async/task.hpp"
@@ -154,8 +152,8 @@ class Server : util::noncopyable {
         }
         constexpr auto retry_delay = std::chrono::milliseconds(100);
         AcceptReserve reserve;
-        async::FdAwaiter<async::FdRegistration::ReadEvent> readable{listen_fd};
-        const auto token = co_await async::detail::CurrentStopToken{};
+        async::ReadAwaiter readable{listen_fd};
+        const auto token = co_await async::current_stop_token();
 
         while (true) {
             reserve.replenish();

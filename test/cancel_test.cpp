@@ -79,7 +79,7 @@ void test_concurrent_loops() {
     std::array<std::jthread, thread_count> threads;
     for (std::size_t index = 0; index < thread_count; ++index) {
         threads[index] = std::jthread([&, index] {
-            auto &loop = async::Loop::current();
+            auto &loop = async::detail::Loop::current();
             start.arrive_and_wait();
             for (std::size_t i = 0; i < tasks_per_thread; ++i) {
                 require_spawn(check_child(completed[index]));
@@ -106,7 +106,7 @@ nexio::async::Task<> write_branch(int fd,
     result = co_await nexio::async::write(fd, "v", 1);
 }
 
-void test_large_first_ready_batch(nexio::async::Loop &loop) {
+void test_large_first_ready_batch(async::detail::Loop &loop) {
     constexpr std::size_t count = 65;
     std::array<SocketPair, count> sockets;
     std::array<char, count> bytes{};
@@ -140,17 +140,17 @@ async::Task<> await_queued_child(
 }
 
 async::Task<> check_scope_token(std::stop_token expected, bool &observed) {
-    const auto token = co_await async::detail::CurrentStopToken{};
+    const auto token = co_await async::current_stop_token();
     observed = token == expected && cancelled(co_await async::sleep_for(1h));
 }
 
 async::Task<> nested_wait(bool &observed) {
-    const auto token = co_await async::detail::CurrentStopToken{};
+    const auto token = co_await async::current_stop_token();
     check(token.stop_possible(), "missing when_any scope");
     co_awaits check_scope_token(token, observed);
 }
 
-void test_external_stop(async::Loop &loop) {
+void test_external_stop(async::detail::Loop &loop) {
     std::stop_source source;
     bool started = false;
     require_spawn(mark_started(started), source.get_token());
@@ -197,7 +197,7 @@ void test_remote_stop() {
     };
     std::array<State, 2> states;
     auto worker = [&](std::size_t index) {
-        auto &loop = async::Loop::current();
+        auto &loop = async::detail::Loop::current();
         auto &[pair, byte, result, timer, nested] = states[index];
         auto token = source.get_token();
         require_spawn(read_branch(pair.fds[0], byte, result), token);
@@ -223,7 +223,7 @@ void test_remote_stop() {
 }
 
 async::Task<> test_scope_inheritance() {
-    const auto root = co_await async::detail::CurrentStopToken{};
+    const auto root = co_await async::current_stop_token();
     check(!root.stop_possible(), "spawn created a cancellation scope");
 
     bool started = false;
@@ -283,7 +283,7 @@ async::Task<> race_read(SignalState &state) {
           "cancelled read consumed data or retained its registration");
 }
 
-void test_read_cancellation(async::Loop &loop, bool poll_before_win) {
+void test_read_cancellation(async::detail::Loop &loop, bool poll_before_win) {
     bool started = false;
     if (poll_before_win) {
         // Reserve the last five dispatches for the race, its two branches,
@@ -321,7 +321,7 @@ async::Task<> test_write_cancellation() {
 int main() {
     ::alarm(15);
     test_concurrent_loops();
-    auto &loop = async::Loop::current();
+    auto &loop = async::detail::Loop::current();
     test_large_first_ready_batch(loop);
     test_external_stop(loop);
     test_remote_stop();

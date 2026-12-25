@@ -1,4 +1,5 @@
 #include "nexio/async/io.hpp"
+#include "nexio/async/loop.hpp"
 #include "nexio/async/sleep.hpp"
 #include "nexio/async/when_any.hpp"
 #include "nexio/net/stream.hpp"
@@ -23,8 +24,8 @@
 #include <utility>
 
 namespace {
-using nexio::async::Loop;
 using nexio::async::Task;
+using nexio::async::detail::Loop;
 using nexio::net::Stream;
 using nexio::tcp::Address;
 using nexio::tcp::Socket;

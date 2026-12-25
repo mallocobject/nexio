@@ -19,7 +19,7 @@ async::Task<> record(std::size_t id, std::vector<std::size_t> &order) {
     co_return;
 }
 
-void test_global_interval(async::Loop &loop) {
+void test_global_interval(Loop &loop) {
     // Leave the counter one dispatch into its interval across run_once().
     std::size_t dispatches = 0;
     check(async::spawn(increment(dispatches)) && loop.run_once() &&
@@ -63,7 +63,7 @@ async::Task<> chain(std::vector<std::size_t> &order) {
     }
 }
 
-void test_run_next(async::Loop &loop) {
+void test_run_next(Loop &loop) {
     std::vector<std::size_t> order;
     check(async::spawn(chain(order)) && async::spawn(record(0, order)) &&
               loop.run_until_idle() && order.size() == 11,
@@ -72,7 +72,7 @@ void test_run_next(async::Loop &loop) {
           "run_next skipped a continuation or starved the local queue");
 }
 
-void test_same_round(async::Loop &loop) {
+void test_same_round(Loop &loop) {
     std::size_t started = 0, children = 0, finished = 0;
     check(async::spawn(parent(started, children, finished)) &&
               loop.run_once() && loop.empty() && started == 1 &&
@@ -80,7 +80,7 @@ void test_same_round(async::Loop &loop) {
           "newly submitted child or woken parent missed the round");
 }
 
-void test_budget(async::Loop &loop) {
+void test_budget(Loop &loop) {
     constexpr auto budget = Scheduler::budget;
     static_assert(budget == 256);
     constexpr auto count = 4 * budget + 1;
@@ -107,7 +107,7 @@ async::Task<int> fail() {
 
 void test_retry(bool submit_children) {
     // Run on a fresh Loop so the first global tick is deterministic.
-    auto &loop = async::Loop::current();
+    auto &loop = Loop::current();
     std::size_t started = 0, children = 0, finished = 0;
     // Overflow puts the failing task at the global head.
     check(async::spawn(fail()).has_value(), "submit failure");
@@ -138,7 +138,7 @@ async::Task<> hold(std::shared_ptr<int> value) {
     co_return;
 }
 
-void test_cancel_queued(async::Loop &loop) {
+void test_cancel_queued(Loop &loop) {
     std::stop_source source;
     auto value = std::make_shared<int>(0);
     for (int i = 0; i < 1024; ++i) {
@@ -185,13 +185,13 @@ struct StealBatch {
     }
 };
 
-void test_steal_order(async::Loop &loop, std::size_t count) {
+void test_steal_order(Loop &loop, std::size_t count) {
     StealBatch batch;
     batch.global_count =
         count > LocalQueue::capacity ? LocalQueue::capacity / 2 : 0;
     std::jthread thief([&] {
         batch.ready.wait();
-        check(async::Loop::current().run_until_idle().has_value(),
+        check(Loop::current().run_until_idle().has_value(),
               "idle steal failed");
     });
     // Publish on the last dispatch so the owner keeps its half until retry.
@@ -236,7 +236,7 @@ void test_concurrent_loops() {
     std::array<std::jthread, workers> threads;
     for (std::size_t i = 0; i < workers; ++i) {
         threads[i] = std::jthread([&, i] {
-            auto &loop = async::Loop::current();
+            auto &loop = Loop::current();
             start.arrive_and_wait();
             for (std::size_t n = 0; n < count; ++n) {
                 check(async::spawn(mark_once(seen[i * count + n])).has_value(),
@@ -254,13 +254,13 @@ void test_concurrent_loops() {
     }
 }
 
-void test_shared_work(async::Loop &loop) {
+void test_shared_work(Loop &loop) {
     std::size_t executed = 0;
     for (std::size_t i = 0; i <= LocalQueue::capacity; ++i) {
         check(async::spawn(increment(executed)).has_value(), "submit");
     }
     std::jthread worker([] {
-        auto &other = async::Loop::current();
+        auto &other = Loop::current();
         check(other.empty(), "unrelated tasks made worker appear busy");
         check(other.run_until_idle() && other.empty(),
               "idle worker failed to take work");
@@ -271,7 +271,7 @@ void test_shared_work(async::Loop &loop) {
           "wrong number of tasks after remote drain");
 }
 
-void test_cancel_spilled(async::Loop &loop) {
+void test_cancel_spilled(Loop &loop) {
     std::stop_source source;
     std::size_t cancelled = 0, live = 0;
     constexpr auto half = LocalQueue::capacity / 2;
@@ -289,7 +289,7 @@ void test_cancel_spilled(async::Loop &loop) {
 }
 
 void run_scheduler_tests() {
-    auto &loop = async::Loop::current();
+    auto &loop = Loop::current();
     test_global_interval(loop);
     test_same_round(loop);
     test_run_next(loop);

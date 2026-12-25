@@ -23,7 +23,7 @@ int main() {
 
     char buf[128]{};
     nexio::util::Expected<size_t> result;
-    auto &loop = nexio::async::Loop::current();
+    auto &loop = nexio::async::detail::Loop::current();
     if (auto submitted =
             nexio::async::spawn(reader(sv[0], buf, sizeof(buf) - 1, result));
         !submitted) {
@@ -37,7 +37,7 @@ int main() {
     nexio::util::Expected<> writer_result;
     auto th = std::thread{[&]() {
         std::this_thread::sleep_for(3s);
-        auto &writer_loop = nexio::async::Loop::current();
+        auto &writer_loop = nexio::async::detail::Loop::current();
         auto submitted =
             nexio::async::spawn(nexio::async::write(sv[1], "hello nexio!", 12));
         writer_result = submitted ? writer_loop.run_until_idle()

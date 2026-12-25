@@ -101,7 +101,7 @@ nexio::async::Task<> sleep_task1() {
 }
 
 int main() {
-    auto &loop = nexio::async::Loop::current();
+    auto &loop = nexio::async::detail::Loop::current();
     if (auto submitted = nexio::async::spawn(sleep_task1()); !submitted) {
         nexio::util::LOG_ERROR("spawn failed: {}", submitted.error().message());
         return 1;

@@ -1,8 +1,6 @@
 #pragma once
 
 #include "nexio/async/io.hpp"
-#include "nexio/async/loop.hpp"
-#include "nexio/async/poller.hpp"
 #include "nexio/async/task.hpp"
 #include "nexio/tcp/address.hpp"
 #include "nexio/tcp/buffer.hpp"
@@ -250,7 +248,7 @@ class Stream : util::noncopyable {
         co_return {};
     }
 
-    async::FdAwaiter<async::FdRegistration::ReadEvent> read_awaiter_;
-    async::FdAwaiter<async::FdRegistration::WriteEvent> write_awaiter_;
+    async::ReadAwaiter read_awaiter_;
+    async::WriteAwaiter write_awaiter_;
 };
 } // namespace nexio::net

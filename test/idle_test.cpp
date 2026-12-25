@@ -237,11 +237,11 @@ async::Task<> publish_one(std::stop_source &stop) {
     co_return;
 }
 
-void test_wake_thief(async::Loop &loop) {
+void test_wake_thief(Loop &loop) {
     std::latch parked{1};
     std::stop_source stop;
     std::jthread thief([&] {
-        auto &other = async::Loop::current();
+        auto &other = Loop::current();
         entering_epoll = &parked;
         check(other.run(stop.get_token()) && other.empty(),
               "sleeping thief did not finish");
@@ -256,7 +256,7 @@ void test_stop_idle_worker() {
     std::latch parked{1};
     std::stop_source stop;
     std::jthread worker([&] {
-        auto &loop = async::Loop::current();
+        auto &loop = Loop::current();
         std::size_t completed = 0;
         check(async::spawn(increment(completed)).has_value(),
               "failed to submit initial work");
@@ -270,20 +270,20 @@ void test_stop_idle_worker() {
 }
 
 async::Task<> run_remote(std::size_t &completed, std::stop_source &stop) {
-    auto *owner = &async::Loop::current();
+    auto *owner = &Loop::current();
     co_awaits increment(completed);
-    check(owner == &async::Loop::current(), "resumed parent on another loop");
+    check(owner == &Loop::current(), "resumed parent on another loop");
     if (completed == LocalQueue::capacity / 2) {
         stop.request_stop();
     }
 }
 
-void test_wake_worker(async::Loop &loop) {
+void test_wake_worker(Loop &loop) {
     std::latch parked{1};
     std::stop_source stop;
     std::size_t remote = 0, local = 0;
     std::jthread worker([&] {
-        auto &other = async::Loop::current();
+        auto &other = Loop::current();
         entering_epoll = &parked;
         check(async::spawn(wait_for_work(), stop.get_token()) &&
                   other.run_until_idle() && other.empty(),
@@ -310,7 +310,7 @@ void run_idle_tests() {
     test_io_batch_notification();
     test_isolated_coordinators();
     test_standalone_reactor();
-    auto &loop = async::Loop::current();
+    auto &loop = Loop::current();
     test_wake_thief(loop);
     test_stop_idle_worker();
     test_wake_worker(loop);

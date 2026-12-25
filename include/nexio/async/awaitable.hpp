@@ -5,8 +5,7 @@
 #include <type_traits>
 #include <utility>
 
-namespace nexio::async {
-namespace detail {
+namespace nexio::async::detail {
 template <typename T>
 inline constexpr bool is_coroutine_handle = false;
 
@@ -29,20 +28,19 @@ constexpr decltype(auto) as_awaiter(A &&a) {
 }
 
 template <typename A>
-using AwaiterOf = decltype(detail::as_awaiter(std::declval<A>()));
-} // namespace detail
+using AwaiterOf = decltype(as_awaiter(std::declval<A>()));
 
 template <typename A, typename P = void>
 concept Awaiter = requires(A &a, std::coroutine_handle<P> h) {
     a.await_ready() ? true : false;
-    { a.await_suspend(h) } -> detail::SuspendResult;
+    { a.await_suspend(h) } -> SuspendResult;
     a.await_resume();
 };
 
 template <typename A, typename P = void>
-concept Awaitable = Awaiter<detail::AwaiterOf<A>, P>;
+concept Awaitable = Awaiter<AwaiterOf<A>, P>;
 
 template <typename A>
 using AwaitValue = std::remove_cvref_t<
-    decltype(std::declval<detail::AwaiterOf<A> &>().await_resume())>;
-} // namespace nexio::async
+    decltype(std::declval<AwaiterOf<A> &>().await_resume())>;
+} // namespace nexio::async::detail

@@ -1,5 +1,6 @@
 #include "nexio/async/awaitable.hpp"
 #include "nexio/async/io.hpp"
+#include "nexio/async/loop.hpp"
 #include "nexio/async/sleep.hpp"
 #include "nexio/nexio.hpp"
 #include "nexio/util/expected.hpp"
@@ -44,17 +45,18 @@ std::suspend_never operator co_await(FreeAwaitable &&) {
     return {};
 }
 
-static_assert(!async::Awaiter<MissingSuspend>);
-static_assert(!async::Awaiter<InvalidSuspend>);
-static_assert(async::Awaiter<TypedAwaiter, int>);
-static_assert(!async::Awaiter<TypedAwaiter>);
-static_assert(std::same_as<async::AwaitValue<TypedAwaiter>, int>);
-static_assert(async::Awaitable<FreeAwaitable>);
-static_assert(async::Awaitable<async::Task<int>>);
-static_assert(!async::Awaitable<async::Task<int> &>);
-static_assert(async::Awaitable<decltype(async::sleep_for(1ms))>);
-static_assert(std::same_as<async::AwaitValue<decltype(async::sleep_for(1ms))>,
-                           nexio::util::Expected<>>);
+static_assert(!async::detail::Awaiter<MissingSuspend>);
+static_assert(!async::detail::Awaiter<InvalidSuspend>);
+static_assert(async::detail::Awaiter<TypedAwaiter, int>);
+static_assert(!async::detail::Awaiter<TypedAwaiter>);
+static_assert(std::same_as<async::detail::AwaitValue<TypedAwaiter>, int>);
+static_assert(async::detail::Awaitable<FreeAwaitable>);
+static_assert(async::detail::Awaitable<async::Task<int>>);
+static_assert(!async::detail::Awaitable<async::Task<int> &>);
+static_assert(async::detail::Awaitable<decltype(async::sleep_for(1ms))>);
+static_assert(
+    std::same_as<async::detail::AwaitValue<decltype(async::sleep_for(1ms))>,
+                 nexio::util::Expected<>>);
 
 void check(bool condition, const char *message) {
     if (!condition) {
@@ -127,7 +129,7 @@ async::Task<> pending_scope(int fd, bool &destroyed) {
           "cancelled scope did not resume normally");
 }
 
-void test_cancel_pending(async::Loop &loop, int fd) {
+void test_cancel_pending(async::detail::Loop &loop, int fd) {
     bool scope_destroyed = false;
     bool queued_destroyed = false;
     std::stop_source source;
@@ -189,7 +191,8 @@ async::Task<> test_mixed_awaitables(int read_fd, int write_fd) {
         async::when_any(async::read(read_fd, &byte, 1), async::sleep_for(1ms));
     using Result =
         nexio::util::Expected<std::variant<std::size_t, std::monostate>>;
-    static_assert(std::same_as<async::AwaitValue<decltype(race)>, Result>);
+    static_assert(
+        std::same_as<async::detail::AwaitValue<decltype(race)>, Result>);
     auto timeout = co_await std::move(race);
     check(timeout && timeout->index() == 1, "direct timer did not win");
 
@@ -345,7 +348,7 @@ async::Task<> test_scope_stop() {
 } // namespace
 
 int main() {
-    auto &loop = nexio::async::Loop::current();
+    auto &loop = nexio::async::detail::Loop::current();
     const auto empty = nexio::async::spawn(nexio::async::Task<>{});
     check(!empty && empty.error() == nexio::util::make_error_code(
                                          nexio::util::Error::EmptyTask),

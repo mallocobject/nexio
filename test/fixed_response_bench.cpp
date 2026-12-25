@@ -88,8 +88,8 @@ async::Task<util::Expected<>> serve(std::uint16_t port) {
     co_await Socket::bind(listener, tcp::Address{port});
     co_await Socket::listen(listener);
 
-    const auto token = co_await async::detail::CurrentStopToken{};
-    async::FdAwaiter<async::FdRegistration::ReadEvent> readable{listener};
+    const auto token = co_await async::current_stop_token();
+    async::ReadAwaiter readable{listener};
     while (!token.stop_requested()) {
         co_awaits readable;
         while (!token.stop_requested()) {

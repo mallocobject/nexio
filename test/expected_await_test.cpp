@@ -1,3 +1,4 @@
+#include "nexio/async/loop.hpp"
 #include "nexio/async/sleep.hpp"
 #include "nexio/nexio.hpp"
 #include "nexio/util/expected.hpp"
@@ -143,7 +144,7 @@ void test_detached_exception() {
     const auto child = ::fork();
     check(child >= 0, "fork failed");
     if (child == 0) {
-        auto &loop = nexio::async::Loop::current();
+        auto &loop = nexio::async::detail::Loop::current();
         bool destroyed = false;
         if (!nexio::async::spawn(throw_in_task(destroyed))) {
             ::_exit(1);
@@ -162,7 +163,7 @@ void test_detached_exception() {
           "detached exception did not invoke std::terminate");
 }
 
-void test_detached_errors(nexio::async::Loop &loop) {
+void test_detached_errors(nexio::async::detail::Loop &loop) {
     bool continued = false;
     auto error = std::make_error_code(std::errc::permission_denied);
     check(nexio::async::spawn(return_failure(error)).has_value(),
@@ -227,7 +228,7 @@ nexio::async::Task<> test_short_circuit() {
 
 int main() {
     test_detached_exception();
-    auto &loop = nexio::async::Loop::current();
+    auto &loop = nexio::async::detail::Loop::current();
     bool finished = false;
     check(nexio::async::spawn(await_ready_values(finished)).has_value(),
           "spawn failed");

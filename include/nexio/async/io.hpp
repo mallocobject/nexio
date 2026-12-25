@@ -12,16 +12,18 @@
 #include <unistd.h>
 
 namespace nexio::async {
-// 同一 fd 同时只允许一个非阻塞未决等待，等待结束前不得关闭。
-template <std::uint32_t EventType>
-struct FdAwaiter {
-    static_assert(EventType == FdRegistration::ReadEvent ||
-                  EventType == FdRegistration::WriteEvent);
+enum class FdEvent : std::uint32_t {
+    Read = detail::FdRegistration::ReadEvent,
+    Write = detail::FdRegistration::WriteEvent,
+};
 
-    explicit FdAwaiter(int fd) : fd_(fd) {
+// 同一 fd 同时只允许一个非阻塞未决等待，等待结束前不得关闭。
+template <FdEvent Event>
+struct FdAwaiter {
+    explicit FdAwaiter(int fd) noexcept : fd_(fd) {
     }
 
-    auto await_ready() const noexcept {
+    bool await_ready() const noexcept {
         return false;
     }
 
@@ -29,7 +31,9 @@ struct FdAwaiter {
     bool await_suspend(std::coroutine_handle<P> handle) {
         return detail::current_reactor().wait(
             handle.promise(),
-            FdRegistration{.fd_ = fd_, .flags_ = EventType | EPOLLONESHOT},
+            detail::FdRegistration{.fd_ = fd_,
+                                   .flags_ = static_cast<std::uint32_t>(Event) |
+                                             EPOLLONESHOT},
             result_);
     }
 
@@ -42,10 +46,13 @@ struct FdAwaiter {
     util::Expected<> result_;
 };
 
+using ReadAwaiter = FdAwaiter<FdEvent::Read>;
+using WriteAwaiter = FdAwaiter<FdEvent::Write>;
+
 inline Task<util::Expected<size_t>> read(int fd, void *buf, size_t nbytes) {
-    const auto token = co_await detail::CurrentStopToken{};
+    const auto token = co_await current_stop_token();
     while (true) {
-        co_awaits FdAwaiter<FdRegistration::ReadEvent>{fd};
+        co_awaits ReadAwaiter{fd};
         if (token.stop_requested()) {
             co_return util::Unexpected{
                 util::make_error_code(util::Error::Cancelled)};
@@ -64,7 +71,7 @@ inline Task<util::Expected<size_t>> read(int fd, void *buf, size_t nbytes) {
 
 inline Task<util::Expected<size_t>>
 write(int fd, const void *buf, size_t nbytes) {
-    const auto token = co_await detail::CurrentStopToken{};
+    const auto token = co_await current_stop_token();
     const char *data = reinterpret_cast<const char *>(buf);
     size_t written = 0;
 
@@ -92,7 +99,7 @@ write(int fd, const void *buf, size_t nbytes) {
             co_return util::Unexpected{util::from_errno(errno)};
         }
 
-        co_awaits FdAwaiter<FdRegistration::WriteEvent>{fd};
+        co_awaits WriteAwaiter{fd};
     }
 
     co_return written;

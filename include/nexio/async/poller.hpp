@@ -10,8 +10,7 @@
 #include <sys/epoll.h>
 #include <vector>
 
-namespace nexio::async {
-namespace detail {
+namespace nexio::async::detail {
 enum class WaitId : std::uint64_t { null = 0 };
 
 inline util::Expected<WaitId> allocate_wait_id(WaitId &next) {
@@ -23,18 +22,16 @@ inline util::Expected<WaitId> allocate_wait_id(WaitId &next) {
     next = static_cast<WaitId>(static_cast<std::uint64_t>(id) + 1);
     return id;
 }
-} // namespace detail
 
 struct FdRegistration {
     inline static constexpr std::uint32_t ReadEvent{EPOLLIN};
     inline static constexpr std::uint32_t WriteEvent{EPOLLOUT};
 
     int fd_{-1};
-    detail::WaitId wait_id_{detail::WaitId::null};
+    WaitId wait_id_{WaitId::null};
     std::uint32_t flags_{EPOLLONESHOT};
 };
 
-namespace detail {
 class Poller : util::noncopyable {
   public:
     using Events = std::span<const epoll_event>;
@@ -95,5 +92,4 @@ class Poller : util::noncopyable {
     std::size_t registered_{0};
     std::vector<epoll_event> events_;
 };
-} // namespace detail
-} // namespace nexio::async
+} // namespace nexio::async::detail

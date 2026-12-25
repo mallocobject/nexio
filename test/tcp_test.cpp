@@ -1,4 +1,5 @@
 #include "nexio/async/io.hpp"
+#include "nexio/async/loop.hpp"
 #include "nexio/tcp/socket.hpp"
 #include "nexio/util/expected.hpp"
 #include <arpa/inet.h>
@@ -249,7 +250,7 @@ void test_loopback() {
                   endpoint,
           "connected endpoints disagree with listener address");
 
-    auto &loop = nexio::async::Loop::current();
+    auto &loop = nexio::async::detail::Loop::current();
     require(nexio::async::spawn(exchange_data(client.get(), server.get())),
             "spawn");
     require(loop.run_until_idle(), "Loop::run_until_idle");

@@ -31,8 +31,8 @@
 
 namespace {
 using namespace std::chrono_literals;
-using nexio::async::Loop;
 using nexio::async::Task;
+using nexio::async::detail::Loop;
 using nexio::http::Request;
 using nexio::http::Response;
 using nexio::http::Server;

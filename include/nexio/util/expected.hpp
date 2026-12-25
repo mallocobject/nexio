@@ -21,6 +21,7 @@ enum class Error : int {
     InvalidRoute,          // 路由注册失败
 };
 
+namespace detail {
 inline const std::error_category &error_category() {
     static const struct : std::error_category {
         const char *name() const noexcept override {
@@ -64,9 +65,10 @@ inline const std::error_category &error_category() {
     } instance;
     return instance;
 }
+} // namespace detail
 
 inline std::error_code make_error_code(Error e) {
-    return {static_cast<int>(e), error_category()};
+    return {static_cast<int>(e), detail::error_category()};
 }
 
 inline std::error_code from_errno(int err) {

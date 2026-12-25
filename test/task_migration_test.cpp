@@ -17,8 +17,8 @@
 
 namespace {
 namespace async = nexio::async;
-using async::Loop;
 using async::Task;
+using async::detail::Loop;
 using namespace std::chrono_literals;
 constexpr auto capacity = async::detail::LocalQueue::capacity;
 static_assert(capacity == async::detail::Scheduler::budget);
@@ -189,7 +189,7 @@ struct Trace {
 
 Task<int> child(Trace &trace, std::stop_token token) {
     trace.child = std::this_thread::get_id();
-    check((co_await async::detail::CurrentStopToken{}) == token,
+    check((co_await async::current_stop_token()) == token,
           "lost inherited token");
     co_return 42;
 }
@@ -299,7 +299,7 @@ void test_when_any(Loop &loop, RaceMode mode) {
 }
 
 Task<> wait_fd(int fd, std::thread::id &resumed) {
-    co_awaits async::FdAwaiter<async::FdRegistration::ReadEvent>{fd};
+    co_awaits async::FdAwaiter<async::FdEvent::Read>{fd};
     resumed = std::this_thread::get_id();
 }
 

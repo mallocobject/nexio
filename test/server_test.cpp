@@ -1,3 +1,5 @@
+#include "nexio/async/loop.hpp"
+#include "nexio/async/poller.hpp"
 #include "nexio/async/when_any.hpp"
 #include "nexio/net/server.hpp"
 #include "nexio/util/expected.hpp"
@@ -21,8 +23,8 @@
 #include <unistd.h>
 
 namespace {
-using nexio::async::Loop;
 using nexio::async::Task;
+using nexio::async::detail::Loop;
 using nexio::net::Server;
 using nexio::net::Stream;
 using nexio::tcp::Address;
