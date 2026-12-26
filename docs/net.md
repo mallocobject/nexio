@@ -25,7 +25,7 @@
 
 - `Stream::create(util::UniqueFd &&fd)` 通过 `::fcntl(fd, F_DUPFD_CLOEXEC, 0)` 复制出独立的 `write_fd`，与 `read_fd` 指向同一内核 socket 文件描述项，但拥有各自独立的 `async::ReadAwaiter` 与 `async::WriteAwaiter`（`FdAwaiter<FdEvent::Read / Write>`）。
 - 这一设计直接满足 [async.md](./async.md) 中“同一 fd 同时仅允许一个未决 epoll 等待”的约束，使连接能够**一边向 `write_fd` 持续写数据，一边在 `read_fd` 上监听对端消息或断连**（例如 SSE 流式推送中的 `wait_disconnect()`）。
-- 也提供 `Stream::create(reader, writer)` 直接接管一对独立 fd（如管道或 `socketpair`）。
+- 单 fd 重载返回 `util::Expected<Stream>`，复制失败时原 `UniqueFd` 仍归调用方所有。双 fd 重载 `Stream::create(std::move(reader), std::move(writer))` 直接返回 `Stream`，接管两个互不相同的有效 fd。
 
 #### 2. 异步读写与零拷贝发送
 
@@ -36,16 +36,22 @@
   - 若 `write_buf` 为空，优先循环直写 `write_fd`（绕过缓冲拷贝）；若一次发完则零缓冲直接返回。
   - 若遇 `EAGAIN` / `EWOULDBLOCK` 或 `write_buf` 已有积压，则将剩余数据追加到 `write_buf` 并调用内部 `flush()` 挂起 `write_awaiter_` 直至全部写完。
 - **`write_many(std::span<const std::string_view> parts)`**：
-  - 当 `write_buf` 为空且分段数 `<= 8`（`kMaxIov`）时，直接调用 `::writev` 聚集写；若一次发完则零拷贝返回，未发完的剩余尾部再落入 `write_buf` 并 `flush()`。
+  - 当 `write_buf` 为空且分段数 `<= 8`（`kMaxIov`）时，直接调用 `::writev` 聚集写；若一次发完就无需拼接或暂存数据，未发完的剩余尾部再落入 `write_buf` 并 `flush()`。
   - 适用于 HTTP 响应头 + 正文、SSE 长度头 + 载荷等分段发送场景。
 - **`send_file(util::UniqueFd file, std::size_t size)`**：
   - 接管文件 fd，先排空 `write_buf`，随后以 Linux 单次上限 `0x7ffff000` 循环调用 `::sendfile` 零拷贝传输；遇 `EAGAIN` 挂起 `write_awaiter_`，文件长度不足时返回 `Error::InsufficientData`。
 - **`shutdown()`**：
   - 先 `flush()` 排空写缓冲，再对 `write_fd` 执行 `SHUT_WR` 半关闭并释放 `write_fd`（保留 `read_fd` 继续读取对端剩余数据）。
 
+#### 3. 生命周期与信号
+
+- `write`、`write_many` 接受借用的视图。任务是惰性的，底层字符串和分段数组在写操作返回之前必须有效。对 `read_buf.peek_string()` 也应先完成写入，再消费或修改缓冲区。
+- `write`、`write_many`、`send_file` 和 `shutdown` 共用写方向，应串行调用。读方向可以同时有一个 `read`。
+- `net::Server::start()` 在监听成功后为整个进程忽略 `SIGPIPE`，返回时不会恢复原处理方式。独立使用 `Stream` 时，应用负责信号策略。写入已断开的连接可能触发 `SIGPIPE`，忽略该信号后仍须处理写入错误。详见 [异步 I/O](./async.md)。
+
 ### `Server`
 
-`net::Server` 在链式配置与连接处理热路径上采用 C++23 `deducing this`（显式对象形参）静态分派：链式方法自动返回派生类引用，连接协程直接静态调用派生类的 `handle_client(net::Stream &stream)` 而无虚函数分派开销。派生类只需声明 `friend class net::Server;` 并实现 `handle_client` 即可成为完整的多线程异步 TCP 服务器。
+`net::Server` 在链式配置与连接处理热路径上采用 C++23 `deducing this`（显式对象形参）静态分派：链式方法自动返回派生类引用，连接协程直接静态调用派生类的 `handle_client(net::Stream &stream)` 而无虚函数分派开销。派生类只需声明 `friend class net::Server;` 并实现私有的 `handle_client`，也可以将处理函数公开。
 
 #### 1. 链式配置与延迟错误通道
 
@@ -62,12 +68,14 @@
 
 #### 2. 接入循环、负载均衡与故障防护
 
-- **单监听排空 + 多 Worker 迁移**：`start()` 仅创建一个监听 socket 与一个监听协程 `server_loop`。每次监听 fd 可读时循环调用 `Socket::accept` 排空全连接队列，同时检查 `stop_token` 响应停机取消；每条新连接自动设置 `TCP_NODELAY` 后通过 `async::spawn` 投递，由工作窃取调度器均匀分散到各 Worker 线程执行。
+- **单监听排空 + 多 Worker 迁移**：`start()` 仅创建一个监听 socket 与一个监听协程 `server_loop`。每次监听 fd 可读时循环调用 `Socket::accept` 排空全连接队列，同时检查 `stop_token` 响应停机取消；每条新连接自动设置 `TCP_NODELAY` 后通过 `async::spawn` 投递，其他 Worker 可以窃取并执行连接任务。
 - **并发槽位与连接回收**：每个连接以 RAII 结构 `Connection{Slot, Stream}` 托管，协程退出时自动关闭 `read_fd`/`write_fd` 并归还信号量槽位。
 - **`EMFILE` 预留 fd 恢复（`AcceptReserve`）**：监听协程预留 2 个 `/dev/null` fd（匹配每连接双 fd 需求）。当 `accept` 因进程 fd 耗尽返回 `Error::ResourceExhausted` 时，临时释放预留 fd、接收并立即关闭一个排队连接（防止 `epoll` 持续触发忙等），随后重新补齐预留 fd 并退避 `100ms`。
-- **异常隔离**：`serve_client` 捕获业务协程返回的错误码与异常并记录 `WARN` 日志，不会影响其他连接或拉停 `Runtime`。
+- **异常隔离**：`serve_client` 捕获业务协程返回的错误码与异常并记录 `WARN` 日志，单条连接的处理错误由此处处理。
 
-#### 3. 最小自定义 TCP Echo Server 示例
+#### 3. TCP Echo 示例
+
+在仓库根目录保存为 `echo.cpp`。这个服务逐次回显读到的字节，TCP 的一次读取可能包含多个发送片段。
 
 ```cpp
 #include <nexio/net/server.hpp>
@@ -95,13 +103,31 @@ class EchoServer : public net::Server {
 
 int main() {
     EchoServer server;
-    auto exp = server.listen("0.0.0.0", 9000).loop(4).start();
+    auto exp = server.listen(9000).loop(4).start();
     if (!exp) {
         util::LOG_ERROR("echo server exited: {}", exp.error().message());
         return 1;
     }
     return 0;
 }
+```
+
+```bash
+g++-14 -std=c++23 -pthread -Iinclude echo.cpp -o echo
+./echo
+```
+
+另开终端运行下面的 Python 3 客户端。它发送一行文本后关闭写方向，继续读取回显。成功时打印 `hello`。
+
+```python
+import socket
+
+with socket.create_connection(("127.0.0.1", 9000), timeout=3) as client:
+    client.sendall(b"hello\n")
+    client.shutdown(socket.SHUT_WR)
+    with client.makefile("rb") as reply:
+        assert reply.read() == b"hello\n"
+    print("hello")
 ```
 
 ---

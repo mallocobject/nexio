@@ -5,6 +5,7 @@
 #include "nexio/util/expected.hpp"
 #include "nexio/util/noncopyable.hpp"
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -100,11 +101,11 @@ class SseWriter : util::noncopyable {
                     util::make_error_code(util::Error::Cancelled)) {
                     co_return util::Unexpected{read_exp.error()};
                 }
-                disconnected_ = true;
+                mark_disconnected();
                 co_return {};
             }
             if (*read_exp == 0) {
-                disconnected_ = true;
+                mark_disconnected();
                 co_return {};
             }
             // 流式响应期间若对端发来额外字节，丢弃以防缓冲增长，结束后不再复用连接。
@@ -119,12 +120,12 @@ class SseWriter : util::noncopyable {
             co_return {};
         }
         finished_ = true;
-        if (disconnected_) {
+        if (disconnected()) {
             co_return {};
         }
         auto result = co_await stream_.write("0\r\n\r\n");
         if (!result) {
-            disconnected_ = true;
+            mark_disconnected();
         }
         co_return result;
     }
@@ -134,14 +135,18 @@ class SseWriter : util::noncopyable {
     }
 
     [[nodiscard]] bool disconnected() const noexcept {
-        return disconnected_;
+        return disconnected_.load(std::memory_order_relaxed);
     }
 
     [[nodiscard]] bool should_close() const noexcept {
-        return disconnected_ || read_discarded_;
+        return disconnected() || read_discarded_;
     }
 
   private:
+    void mark_disconnected() noexcept {
+        disconnected_.store(true, std::memory_order_relaxed);
+    }
+
     async::Task<util::Expected<>> send_prefixed(std::string_view prefix,
                                                 std::string_view text) {
         if (finished_) {
@@ -207,14 +212,14 @@ class SseWriter : util::noncopyable {
     write_parts(std::span<const std::string_view> parts) {
         auto result = co_await stream_.write_many(parts);
         if (!result) {
-            disconnected_ = true;
+            mark_disconnected();
         }
         co_return result;
     }
 
     net::Stream &stream_;
     bool finished_{false};
-    bool disconnected_{false};
+    std::atomic<bool> disconnected_{false};
     bool read_discarded_{false};
 };
 } // namespace nexio::http

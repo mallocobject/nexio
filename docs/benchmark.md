@@ -2,18 +2,20 @@
 
 > 导航：[首页](../README.md) · [Async](./async.md) · [TCP](./tcp.md) · [Net](./net.md) · [HTTP](./http.md) · [Util](./util.md) · **Benchmark**
 
-Nexio 提供两类压测可执行目标，分别用于评估**完整 HTTP/1.1 业务栈性能**与**纯异步运行时调度上限**：
+下列两个目标都能响应 `GET /`。前者经过 HTTP 路由和响应构造，后者直接写出预先准备好的报文。两者都包含网络、系统调用和调度成本。
 
 | 目标程序 | 源码位置 | 覆盖链路 | 每连接资源 | 评估目的 |
 | --- | --- | --- | --- | --- |
-| `main_test` | `test/main.cpp` | `http::Server` → `net::Stream` 双 fd → `Parser` → 路径归一化 → `RadixTree` → `Response`/`Sender` | 2 个 fd + 读写 `tcp::Buffer` | 真实 HTTP/1.1 全协议栈端到端吞吐与延迟 |
-| `fixed_response_bench` | `test/fixed_response_bench.cpp` | `async::Runtime` → `Socket::accept` → `async::read` / `async::write` 静态报文 | 1 个 fd + 4 KiB 协程栈缓冲 | 剥离 HTTP 解析与路由后的纯调度器 + Reactor 吞吐上限 |
+| `main_test` | [test/main.cpp](../test/main.cpp) | `http::Server` → `net::Stream` 双 fd → `Parser` → 路径归一化 → `RadixTree` → `Response`/`Sender` | 2 个 fd + 读写 `tcp::Buffer` | 真实 HTTP/1.1 全协议栈端到端吞吐与延迟 |
+| `fixed_response_bench` | [test/fixed_response_bench.cpp](../test/fixed_response_bench.cpp) | `async::Runtime` → `Socket::accept` → `async::read` / `async::write` 静态报文 | 1 个 fd + 4 KiB 协程帧缓冲 | 观察省去通用解析、路由及响应构造后的吞吐 |
 
 ---
 
 ## 完整 HTTP/1.1 协议栈压测对比
 
 ### 测试环境与配置
+
+本节保留历史测量数据。当前 `main_test` 使用 4 个 Worker，`GET /` 返回 `text/plain; charset=utf-8`。原测试使用 8 个 Worker 和 `text/html; charset=utf-8`。比较结果时还要考虑 CPU 绑定、背景负载和编译选项。
 
 - **硬件与系统**：80 核 Intel Xeon Silver 4316，Ubuntu 24.04 / Linux 6.8，`tcp_tw_reuse = 2`
 - **编译配置**：`g++-14`，Release（`-O3 -DNDEBUG`）
@@ -49,15 +51,13 @@ Nexio 提供两类压测可执行目标，分别用于评估**完整 HTTP/1.1 �
 | **Nexio** | 单监听排空 + 工作窃取 / 双 fd | **104,830** | **`2.00ms / 1.41ms / 3.10ms / 7.55ms`** `/ 228.88ms` | **`55.6% – 56.9%`** (449%) | 16.3 MiB (15.1 MiB) | `22 → 657 → 22` | 0 |
 | **[Drogon](https://github.com/drogonframework/drogon)** v1.9.14 | `trantor` 多 EventLoop | 90,884 | `5.11ms / 3.84ms / 13.58ms / 20.63ms / 47.92ms` | `57.3% – 65.2%` (498%) | `3,049 MiB` (3,049 MiB) | `46 → 275 → 46` | 0 |
 | **[Oat++](https://github.com/oatpp/oatpp)** v1.4.0 | Async API (`Executor(5,2,1)`) | 47,233 | `3.80ms / 3.37ms / 7.80ms / 16.96ms / 47.30ms` | `17.0% – 45.1%` (298%) | 19.0 MiB (10.5 MiB) | `12 → 481 → 12` | 0 |
-| **[Crow](https://github.com/CrowCpp/Crow)** v1.3.4 | Standalone Asio `epoll` | `129,109`* | `2.74ms / 2.48ms / 3.91ms / 4.52ms / 32.41ms` | `32.4% – 96.2%` (548%) | 6.5 MiB (6.5 MiB) | `30 → 349 → 30` | `read: 3,878,787`* |
+| **[Crow](https://github.com/CrowCpp/Crow)** v1.3.4 | Standalone Asio `epoll` | `129,109` | `2.74ms / 2.48ms / 3.91ms / 4.52ms / 32.41ms` | `32.4% – 96.2%` (548%) | 6.5 MiB (6.5 MiB) | `30 → 349 → 30` | `read: 3,878,787` |
 
-> 说明：
-> - **长连接**：Nexio（`671.3k`）领先 Hical、Crow 与 Oat++，P99（`1.31ms`）接近 Drogon（`1.23ms`）且内存（`7.7 MiB`）仅为其约一半；Hical 的 `SO_REUSEPORT` 静态分核在长连接下出现核间不均（`53.9% – 98.2%`），拉高了 P99（`5.19ms`）。
-> - **短连接**：Hical 凭借 8 核 `SO_REUSEPORT` 并行接入吞吐占优，Nexio 在全部 0 错误组中保持最低的 Avg/P50/P99 延迟（`7.55ms`）和 `1.3%` 核间极差，且吞吐反超 Drogon（`+15.3%`）；Drogon 短连接 273 万次建连后 `VmRSS` 涨至 `3.05 GiB` 且静置未回落；Crow 短连接几乎每请求触发 1 次 `wrk` socket read 异常（`3,878,787` / `3,878,834`），故标记 `*` 仅供参考。
+长连接测试中，Nexio 的 P99 为 1.31 ms，8 个核的使用率相差 0.7 个百分点。短连接测试中，Nexio 的 P99 为 7.55 ms，在无错误的各组中最低。Drogon 的短连接测试在约 273 万次建连后记录到 3,049 MiB 的常驻内存。Crow 的 3,878,834 次短连接请求中记录了 3,878,787 次读取错误，该行仅作参考。
 
 ### 运行方式
 
-`test/main.cpp` 默认监听 `127.0.0.1:8081`、开启 `loop(4)`（复现 8 核压测时可将 `loop(4)` 改为 `loop(8)` 并配合 `taskset -c` 隔离服务端与 `wrk` 核组）：
+在仓库根目录执行以下命令。两个示例默认都监听 `127.0.0.1:8081`，切换前请先按 `Ctrl+C` 停止正在运行的服务。
 
 ```bash
 cmake --preset release
@@ -67,7 +67,7 @@ cmake --build --preset release --target main_test
 
 ---
 
-## 固定响应纯运行时基准（`fixed_response_bench`）
+## 固定响应基准（`fixed_response_bench`）
 
 `fixed_response_bench` 仅用于无请求体的 `GET / HTTP/1.1` 压测，识别请求头边界与 `Connection: close`，响应固定为 `Hello, World!`。
 
@@ -81,9 +81,9 @@ cmake --build --preset release --target fixed_response_bench
 ./build/release/test/fixed_response_bench 4 8081
 ```
 
-### 运行 `wrk`
+## 用 `wrk` 测试两种服务
 
-在另一个终端分别测试长、短连接与不同并发数（每组预热 3 秒，正式计时 30 秒）：
+另开一个终端，先用 `curl -i http://127.0.0.1:8081/` 确认收到 `200 OK` 和 `Hello, World!`。以下命令使用 4 个压测线程，分别测试两种连接方式与两档并发，先预热 3 秒再计时 30 秒。需要预先安装 `wrk`。
 
 ```bash
 for mode in keep-alive close; do
@@ -94,7 +94,16 @@ for mode in keep-alive close; do
 done
 ```
 
-按 `Ctrl+C` 结束服务。
+如需接近历史对比的配置，在 `test/main.cpp` 中将 `.loop(4)` 改为 `.loop(8)`，将 `hello` 的内容类型改为 `text/html; charset=utf-8`，重新编译并运行 `main_test`。根据机器拓扑用 `taskset -c` 为服务端和客户端选择不重叠的物理核，压测端采用以下参数。
+
+```bash
+for mode in keep-alive close; do
+    wrk -t12 -c400 -d3s -H "Connection: $mode" http://127.0.0.1:8081/
+    wrk -t12 -c400 -d30s --latency -H "Connection: $mode" http://127.0.0.1:8081/
+done
+```
+
+记录吞吐、P99、非成功响应和 Socket 错误。结束后按 `Ctrl+C` 停止服务。
 
 ---
 

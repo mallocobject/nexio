@@ -542,7 +542,24 @@ void test_http_server_sse_end_to_end() {
                   "keep-alive reuse after SSE failed");
         }
 
-        // 2. GET SSE 推流中途客户端断开，服务端通过 wait_disconnect()
+        // 分块 POST 和下一条 GET 一起发送，验证解码结果与请求边界。
+        {
+            UniqueFd client = connect_loopback(port);
+            write_all(client.get(),
+                      "POST /v1/chat HTTP/1.1\r\nHost: localhost\r\n"
+                      "Transfer-Encoding: chunked\r\n\r\n"
+                      "3;tag=first\r\nhel\r\n2\r\nlo\r\n0\r\nX-End: yes\r\n\r\n"
+                      "GET /ping HTTP/1.1\r\nHost: localhost\r\n"
+                      "Connection: close\r\n\r\n");
+            const auto raw = read_all_until_eof(client.get());
+            check(raw.starts_with("HTTP/1.1 200 OK\r\n") &&
+                      raw.contains("data: hello\n\n") &&
+                      raw.contains("\r\n0\r\n\r\nHTTP/1.1 200 OK\r\n") &&
+                      raw.ends_with("\r\n\r\npong"),
+                  "pipelined chunked POST and GET failed");
+        }
+
+        // GET SSE 推流中途客户端断开，服务端通过 wait_disconnect()
         // 立即感知。
         {
             UniqueFd client = connect_loopback(port);

@@ -1,106 +1,46 @@
-#include "nexio/async/io.hpp"
-#include "nexio/async/loop.hpp"
-#include "nexio/async/sleep.hpp"
-#include "nexio/async/task.hpp"
-#include "nexio/util/expected.hpp"
-#include "nexio/util/logger.hpp"
 #include <chrono>
-#include <cstddef>
-#include <iostream>
-#include <system_error>
-#include <unistd.h>
-#include <utility>
+#include <nexio/async/runtime.hpp>
+#include <nexio/async/sleep.hpp>
+#include <nexio/async/when_any.hpp>
+#include <nexio/util/logger.hpp>
+#include <variant>
 
+using namespace nexio;
 using namespace std::chrono_literals;
 
-enum class Error : int {
-    Empty = -1,
-    Success = 0,
-};
-
-inline const std::error_category &error_category() {
-    static const struct : std::error_category {
-        const char *name() const noexcept override {
-            return "NexioCoreError";
-        }
-
-        std::string message(int ev) const override {
-            switch (static_cast<Error>(ev)) {
-                using enum Error;
-            case Empty:
-                return "Empty value";
-            default:
-                return "Unknown core error";
-            }
-        }
-    } instance;
-    return instance;
-}
-
-nexio::async::Task<int> task3() {
-    // co_return std::unexpected{
-    //     std::error_code{static_cast<int>(Error::Empty), error_category()}};
+async::Task<int> answer() {
     co_return 42;
 }
 
-nexio::async::Task<int> task2() {
-    auto result = co_await task3();
-    std::cout << result << std::endl;
-
-    co_return result;
+async::Task<util::Expected<int>> load_value() {
+    co_awaits async::sleep_for(10ms);
+    co_return co_await answer();
 }
 
-nexio::async::Task<nexio::util::Expected<>> task1() {
-    auto task = task2();
-    auto val = co_await std::move(task);
-    std::cout << val << std::endl;
-
-    (void)co_await nexio::async::sleep_for(2s);
-
-    std::cout << "finish" << std::endl;
-    co_return nexio::util::Expected<>{};
+async::Task<> report_slow_task() {
+    // 入口任务退出时会请求停止。取消后不再打印提醒。
+    if (co_await async::sleep_for(100ms)) {
+        util::LOG_WARN("still waiting");
+    }
 }
 
-nexio::async::Task<> sleep_task3() {
-    nexio::util::LOG_INFO("sleep_task3 begin");
-    auto begin = std::chrono::high_resolution_clock::now();
-    co_await nexio::async::sleep_for(3s);
-    auto end = std::chrono::high_resolution_clock::now();
-    auto delta_time =
-        std::chrono::duration_cast<std::chrono::milliseconds>(end - begin);
-    nexio::util::LOG_INFO("sleep_task3 end: {}", delta_time);
-}
+async::Task<util::Expected<>> app() {
+    const auto token = co_await async::current_stop_token();
+    co_await async::spawn(report_slow_task(), token);
 
-nexio::async::Task<> sleep_task2() {
-    nexio::util::LOG_INFO("sleep_task2 begin");
-    auto begin = std::chrono::high_resolution_clock::now();
-    co_await nexio::async::sleep_for(2s);
-    auto end = std::chrono::high_resolution_clock::now();
-    auto delta_time =
-        std::chrono::duration_cast<std::chrono::milliseconds>(end - begin);
-    nexio::util::LOG_INFO("sleep_task2 end: {}", delta_time);
-}
-
-nexio::async::Task<> sleep_task1() {
-    nexio::util::LOG_INFO("sleep_task1 begin");
-    auto begin = std::chrono::high_resolution_clock::now();
-    co_await sleep_task2();
-    co_await sleep_task3();
-    auto end = std::chrono::high_resolution_clock::now();
-    auto delta_time =
-        std::chrono::duration_cast<std::chrono::milliseconds>(end - begin);
-    nexio::util::LOG_INFO("sleep_task1 end: {}", delta_time);
+    auto winner = co_awaits async::when_any(load_value(), async::sleep_for(1s));
+    if (winner.index() == 1) {
+        co_return util::Unexpected{util::make_error_code(util::Error::Timeout)};
+    }
+    util::LOG_INFO("answer = {}", std::get<0>(winner));
+    co_return {};
 }
 
 int main() {
-    auto &loop = nexio::async::detail::Loop::current();
-    if (auto submitted = nexio::async::spawn(sleep_task1()); !submitted) {
-        nexio::util::LOG_ERROR("spawn failed: {}", submitted.error().message());
+    auto result = async::Runtime::instance().run(app(), 4);
+    if (!result) {
+        util::LOG_ERROR("runtime failed: {}", result.error().message());
         return 1;
     }
-    if (auto result = loop.run_until_idle(); !result) {
-        nexio::util::LOG_ERROR("Loop::run_until_idle failed: {}",
-                               result.error().message());
-        return 1;
-    }
+    return 0;
 }

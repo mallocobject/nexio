@@ -70,9 +70,10 @@ struct TaskPromise final : TaskPromiseBase, TaskReturn<T> {
     template <typename Awaitable>
     decltype(auto) await_transform(Awaitable &&awaitable) noexcept {
         if constexpr (is_expected_result<std::remove_cvref_t<Awaitable>>) {
-            NEXIO_ASSERT(is_expected_result<T>,
-                         "co_await/co_awaits on util::Expected requires "
-                         "Task<util::Expected<...>>");
+            // 编译期断言
+            static_assert(is_expected_result<T>,
+                          "co_await/co_awaits on util::Expected requires "
+                          "Task<util::Expected<...>>");
             return ExpectedAwaiter<Awaitable>{
                 std::forward<Awaitable>(awaitable)};
         } else {

@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | `Address` | `tcp/address.hpp` | IPv4 地址与端口的 `constexpr` 值类型，支持严格解析、`sockaddr_in` 转换与 `std::format` 格式化。 |
 | `Socket` | `tcp/socket.hpp` | 无状态静态套接字原语，封装非阻塞创建、选项设置、监听、连接、半关闭与地址查询。 |
-| `Buffer` | `tcp/buffer.hpp` | 三段式连续字节缓冲，支持 `prepend` 预留头、`readv` 应急扩容、大端整数编解码与自动缩容。 |
+| `Buffer` | `tcp/buffer.hpp` | 三段式连续字节缓冲，支持 `prepend` 预留头、`readv` 应急扩容、大端整数编解码与按需缩容。 |
 
 ---
 
@@ -24,7 +24,7 @@
 
 - **构造方式**：
   - `Address{}`：`constexpr` 默认构造 `0.0.0.0:0`。
-  - `Address{port}`：默认绑定回环地址 `127.0.0.1:port`（`loopback_only = true`）；显式传入 `Address{port, false}` 则绑定全网卡 `0.0.0.0:port`。
+  - `Address{port}`：表示回环地址 `127.0.0.1:port`（`loopback_only = true`）；显式传入 `Address{port, false}` 则表示所有本地 IPv4 地址 `0.0.0.0:port`。
   - `Address{octets, port}` / `Address{sockaddr_in}`：`constexpr` 按 4 字节数组或原生结构构造。
   - `Address::parse(ip, port)`：使用 `std::from_chars` 严格解析点分十进制 IPv4（拒绝空段、超 255、非法字符及多位数前导零如 `01.2.3.4`），失败返回 `util::Error::InvalidAddress`。
 - **查询与格式化**：
@@ -44,11 +44,16 @@
   - `Socket::connect(fd, addr)` 在立即建连（返回 `0`）或后台建连（`EINPROGRESS`）时均返回成功；
   - 真正的建连结果需等待套接字可写（例如 `async::WriteAwaiter`，即 `async::FdAwaiter<async::FdEvent::Write>`）后调用 `Socket::check_socket_error(fd)` 读取 `SO_ERROR` 确认。
 
+#### 创建并检查监听套接字
+
+示例请求系统分配一个空闲端口，用 `get_socket_name` 读取实际地址。`create_listener` 把 fd 所有权交给调用方，程序退出时由 `UniqueFd` 关闭。
+
 ```cpp
 #include <nexio/tcp/address.hpp>
 #include <nexio/tcp/socket.hpp>
 #include <nexio/util/unique_fd.hpp>
 #include <cstdint>
+#include <iostream>
 #include <string_view>
 
 using namespace nexio;
@@ -75,6 +80,27 @@ util::Expected<util::UniqueFd> create_listener(std::string_view ip,
     }
     return fd;
 }
+
+int main() {
+    auto fd = create_listener("127.0.0.1", 0);
+    if (!fd) {
+        std::cerr << fd.error().message() << '\n';
+        return 1;
+    }
+    auto local = tcp::Socket::get_socket_name(*fd);
+    if (!local) {
+        std::cerr << local.error().message() << '\n';
+        return 1;
+    }
+    std::cout << local->to_formatted_string() << '\n';
+}
+```
+
+在仓库根目录保存为 `listener.cpp`，运行后可看到 `127.0.0.1` 和系统分配的端口号。
+
+```bash
+g++-14 -std=c++23 -pthread -Iinclude listener.cpp -o listener
+./listener
 ```
 
 ### `Buffer`
@@ -91,7 +117,7 @@ util::Expected<util::UniqueFd> create_listener(std::string_view ip,
          (kPrependSize = 32)                  (kInitBufferSize = 1024)
 ```
 
-- **核心常量**：`kPrependSize = 32`（头部预留区）、`kInitBufferSize = 1024`（初始容量）、`kShrinkThreshold = 16 KiB`（自动缩容阈值）。
+- **核心常量**：`kPrependSize = 32`（头部预留区）、`kInitBufferSize = 1024`（初始容量）、`kShrinkThreshold = 16 KiB`（调用 `try_shrink()` 时的缩容阈值）。
 - **读写与视图**：
   - 零拷贝视图：`readable()`（`std::span<const std::byte>`）、`peek()` / `peek_string()`、`writable()`。
   - 写入与回填：`append(...)`（空间不足时先尝试将可读区搬移回 `kPrependSize` 复用已读空间，仍不足再扩容）、`prepend(...)`（向前写入协议长度头等前缀）。

@@ -13,8 +13,6 @@ project(nexio LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package(Threads REQUIRED)
-
 add_library(nexio INTERFACE)
 add_library(nexio::nexio ALIAS nexio)
 

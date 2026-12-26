@@ -2,58 +2,58 @@
 #include <nexio/async/sleep.hpp>
 #include <nexio/async/when_any.hpp>
 #include <nexio/http/server.hpp>
-#include <string>
+#include <nexio/util/logger.hpp>
 #include <string_view>
-#include <utility>
 
+namespace {
 using namespace nexio;
 using namespace std::chrono_literals;
+using StreamTask = async::Task<util::Expected<>>;
+using Reply = async::Task<util::Expected<http::Response>>;
+
+Reply hello(const http::Request &) {
+    co_return http::Response{}
+        .with_status(200)
+        .content_type("text/plain; charset=utf-8")
+        .with_body("Hello, World!");
+}
+
+Reply chat(const http::Request &req) {
+    if (req.body.empty()) {
+        co_return http::Response{}
+            .with_status(400)
+            .content_type("application/json")
+            .with_body(R"({"error":"empty prompt"})");
+    }
+
+    // 回调在路由协程返回后执行，按值保存需要回显的正文。
+    co_return http::Response{}.with_sse(
+        [prompt = req.body](http::SseWriter &sse) -> StreamTask {
+            co_awaits sse.send_comment("keep-alive");
+            const std::string_view messages[] = {prompt, "[DONE]"};
+            for (auto message : messages) {
+                auto winner = co_awaits async::when_any(async::sleep_for(80ms),
+                                                        sse.wait_disconnect());
+                if (winner.index() == 1) {
+                    co_return {}; // 客户端已经断开
+                }
+                co_awaits sse.send_data(message);
+            }
+            co_return {};
+        });
+}
+} // namespace
 
 int main() {
-    auto exp =
-        http::Server::server()
-            .get("/",
-                 [](const http::Request &)
-                     -> async::Task<util::Expected<http::Response>> {
-                     co_return http::Response{}
-                         .with_status(200)
-                         .content_type("text/plain; charset=utf-8")
-                         .with_body("Hello, World!");
-                 })
-            .post("/v1/chat",
-                  [](const http::Request &req)
-                      -> async::Task<util::Expected<http::Response>> {
-                      if (req.body.empty()) {
-                          co_return http::Response{}
-                              .with_status(400)
-                              .content_type("application/json")
-                              .with_body(R"({"error":"empty prompt"})");
-                      }
-
-                      // 按值移动所需数据，避免在流式回调中悬空引用外层局部变量
-                      std::string prompt = req.body;
-                      co_return http::Response{}.with_sse(
-                          [prompt = std::move(prompt)](http::SseWriter &sse)
-                              -> async::Task<util::Expected<>> {
-                              co_awaits sse.send_comment("keep-alive");
-
-                              const std::string_view chunks[] = {prompt,
-                                                                 "[DONE]"};
-                              for (const auto chunk : chunks) {
-                                  auto raced = co_await async::when_any(
-                                      async::sleep_for(80ms),
-                                      sse.wait_disconnect());
-                                  if (!raced || raced->index() == 1) {
-                                      // 客户端已断开或服务停止，立即中止后续生成
-                                      co_return {};
-                                  }
-                                  co_awaits sse.send_data(chunk);
-                              }
-                              co_return {};
-                          });
-                  })
-            .listen(8081)
-            .loop(4)
-            .start();
-    return exp ? 0 : 1;
+    auto result = nexio::http::Server::server()
+                      .get("/", hello)
+                      .post("/v1/chat", chat)
+                      .listen(8081)
+                      .loop(4)
+                      .start();
+    if (!result) {
+        nexio::util::LOG_ERROR("server failed: {}", result.error().message());
+        return 1;
+    }
+    return 0;
 }

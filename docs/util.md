@@ -50,43 +50,50 @@
 
 - **每线程块池（`ProducerCtx`）**：每个调用日志的线程通过 `thread_local` 缓存各自独立的 `ProducerCtx`，先将格式化后的日志追加到 64 KiB 固定大小的 `LogBlock` 链表中，避免多生产者共用同一把全局锁。
 - **按块唤醒与周期刷盘**：当某个 64 KiB 块写满时唤醒后台 `std::jthread`，通过 `std::list::splice` 批量接管各生产者的 `pending` 块并经 `fwrite_unlocked` 顺序写出，随后归还到各生产者的 `recycled` 复用池；后台线程同时按 `flush_interval` 周期性刷出未满块，并在空闲周期将 `recycled` 修剪至上限 `2` 块防止长期占用内存。
-- **自动滚动**：单文件写入超过 `roll_size` 或跨自然日时自动切换新日志文件（格式 `<dir>/<prefix><YYYY-MM-DDTHH-MM-SS>.log`，同秒内多次滚动自动追加 `-<n>` 后缀）。
+- **自动滚动**：单文件写入超过 `roll_size` 或在定期检查时检测到 UTC 日期变化，会切换新日志文件（格式 `<dir>/<prefix><YYYY-MM-DDTHH-MM-SS>.log`，同秒内多次滚动自动追加 `-<n>` 后缀）。
 
 #### 4. 调试断言（`NEXIO_ASSERT`）
 
 - 未定义 `NDEBUG` 时，`NEXIO_ASSERT(cond, ...)` 在条件为假时先调用 `util::LOG_ERROR("Assertion Failed: {}", __VA_ARGS__)`，再触发调试断点（Linux/GCC 下为 `std::raise(SIGTRAP)`）并调用 `std::abort()`。
 - 定义 `NDEBUG` 时展开为 `((void)0)`，不求值断言表达式。
 
-#### 5. 用法示例
+#### 5. 文件日志示例
+
+在仓库根目录保存为 `logger.cpp`。示例创建日志目录并配置文件输出，正常退出时后台线程会写完剩余日志。
 
 ```cpp
 #include <nexio/util/logger.hpp>
 #include <chrono>
+#include <filesystem>
 
 using namespace nexio;
 using namespace std::chrono_literals;
 
 int main() {
-    // 支持环境变量 LOG_LEVEL / LOG_PATH，也可代码配置
+    std::filesystem::create_directories("./logs");
     util::set_log_threshold(util::LogLevel::INFO);
     // 目录、前缀、滚动大小、刷盘周期、滚动检查频次（每线程 64 KiB 块池异步落盘）
     util::set_log_path("./logs", "nexio-", 100 * 1024 * 1024, 3s, 1024);
 
-    util::LOG_INFO("runtime started with {} workers", 4);
-    util::LOG_WARN("slow task cost={}ms", 125);
-    util::LOG_ERROR("accept failed: {}", "EMFILE");
-
-    int workers = 4;
+    constexpr int workers = 4;
     NEXIO_ASSERT(workers > 0, "worker count must be positive");
+    util::LOG_INFO("runtime started with {} workers", workers);
+    util::LOG_WARN("slow task cost={}ms", 125);
     return 0;
 }
+```
+
+```bash
+g++-14 -std=c++23 -pthread -Iinclude logger.cpp -o logger
+./logger
+grep 'runtime started' ./logs/nexio-*.log
 ```
 
 ---
 
 ### 统一错误模型（`expected.hpp`）
 
-Nexio 全部热路径（协程、I/O、TCP、Net、HTTP）均以 `util::Expected<T>`（即 `std::expected<T, std::error_code>`）替代异常传播错误，配合 `util::Unexpected` 返回错误码，并在协程中通过 `co_awaits` 实现零挂起解包与错误短路（详见 [async.md](./async.md)）：
+I/O 和网络接口使用 `util::Expected<T>`（即 `std::expected<T, std::error_code>`）表示成功值或错误码。`util::Unexpected{ec}` 构造失败结果。`co_awaits` 可在返回 `Task<util::Expected<T>>` 的协程中传播错误码。协程体抛出的异常仍按 [Task 的异常规则](./async.md) 处理。
 
 - **核心错误码（`util::Error`，错误类别名 `"NexioCoreError"`）**：
   - `Timeout`、`Cancelled`、`BrokenPipe`、`ConnectionReset`、`ConnectionAborted`

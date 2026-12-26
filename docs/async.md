@@ -2,13 +2,18 @@
 
 > 导航：[首页](../README.md) · **Async** · [TCP](./tcp.md) · [Net](./net.md) · [HTTP](./http.md) · [Util](./util.md) · [Benchmark](./benchmark.md)
 
-`nexio::async` 是 Nexio 的 Linux C++23 异步协程核心层，提供基于 `epoll`、定时器与多线程工作窃取调度的协作式并发原语。常规服务共享一个 `nexio::async::Runtime` 单例，调用线程本身也作为 0 号 Worker 参与调度：
+`nexio::async` 是 Nexio 的 Linux C++23 异步协程核心层，提供基于 `epoll`、定时器与多线程工作窃取调度的协作式并发原语。调用 `Runtime::instance().run(app(), 4)` 会让调用线程和另外 3 个线程一起执行任务。下面是一个可独立编译的最小程序。
 
 ```cpp
-#include <nexio/nexio.hpp>
+#include <nexio/async/runtime.hpp>
+#include <nexio/async/sleep.hpp>
+#include <chrono>
+#include <iostream>
 
-nexio::async::Task<> app() {
-    co_return;
+nexio::async::Task<nexio::util::Expected<>> app() {
+    co_awaits nexio::async::sleep_for(std::chrono::milliseconds{10});
+    std::cout << "timer fired\n";
+    co_return {};
 }
 
 int main() {
@@ -16,6 +21,8 @@ int main() {
     return result ? 0 : 1;
 }
 ```
+
+[完整示例](../test/task_test.cpp) 演示 `spawn`、停止令牌与 `when_any`。在仓库根目录执行 [快速开始](../README.md#快速开始) 中的构建命令即可运行。
 
 - 聚合入口：`<nexio/nexio.hpp>`（统一导出 `async`、`tcp`、`net`、`http` 与 `util` 全部公开头文件）
 - 按需引入：`<nexio/async/runtime.hpp>`、`<nexio/async/task.hpp>`、`<nexio/async/when_any.hpp>`、`<nexio/async/io.hpp>`、`<nexio/async/sleep.hpp>`
@@ -30,10 +37,10 @@ int main() {
 | 公开原语 | `when_any` | `async/when_any.hpp` | 多分支并发竞态与结构化取消清理（内部通过 `detail::Awaitable` 适配各类等待对象）。 |
 | 公开原语 | `FdEvent` / `FdAwaiter` / `read` / `write` | `async/io.hpp` | 基于 `EPOLLONESHOT` 的非阻塞 fd 等待（含 `ReadAwaiter` / `WriteAwaiter` 别名）与读写协程。 |
 | 公开原语 | `sleep_for` | `async/sleep.hpp` | 基于 `steady_clock` 的可取消定时等待。 |
-| 内部循环 | `detail::Loop` | `async/loop.hpp` | 线程本地事件循环与唯一控制流中介，统一编排 `Reactor` 与 `Scheduler`。 |
+| 内部循环 | `detail::Loop` | `async/loop.hpp` | 在当前线程轮询 I/O 并调度就绪任务。 |
 | 本地调度 | `detail::Scheduler` / `LocalQueue` / `TaskList` | `async/scheduler.hpp`、`local_queue.hpp`、`task_list.hpp` | 线程本地 256 槽无锁环形队列、LIFO 接续槽、子任务延迟发布与调度预算控制。 |
 | 跨线程协调 | `detail::Coordinator` / `GlobalQueue` / `WorkerRegistry` / `Idle` | `async/coordinator.hpp`、`global_queue.hpp`、`worker_registry.hpp`、`idle.hpp` | 跨线程协调聚合根、共享溢出队列、活跃队列目录、搜索限流与 `ParkGuard` 两阶段休眠。 |
-| 事件与唤醒 | `detail::Reactor` / `Poller` / `FdRegistration` / `Waker` | `async/reactor.hpp`、`poller.hpp`、`waker.hpp` | 独立于调度器的 `epoll` 多路复用、定时器管理、单调 `WaitId`、取消回收与 16B 值类型唤醒句柄。 |
+| 事件与唤醒 | `detail::Reactor` / `Poller` / `FdRegistration` / `Waker` | `async/reactor.hpp`、`poller.hpp`、`waker.hpp` | 独立于调度器的 `epoll` 多路复用、定时器管理、单调 `WaitId`、取消回收与唤醒句柄。 |
 
 ---
 
@@ -41,13 +48,13 @@ int main() {
 
 ### `Runtime`
 
-`Runtime::instance().run(task, worker_count = 1)` 阻塞运行直至入口协程完成或任一 Worker 出错：
+`Runtime::instance().run(task, worker_count = 1)` 在入口协程完成或任一 Worker 出错时请求停止，等待各线程排空任务再返回。未绑定停止令牌的后台等待可能延迟返回。
 
 - **运行约束**：
   - `worker_count` 默认为 `1`，需满足 `Runtime::valid_worker_count`（`>= 1` 且不超过 `std::latch::max()`）；调用线程作为 0 号 Worker 参与调度。
   - 调用线程的 `detail::Loop::current()` 必须空闲（`empty() == true` 且未运行）；传入空 `Task` 返回 `Error::EmptyTask`。
   - 并发或嵌套调用 `run` 返回 `Error::InvalidOperation`；本次运行完全结束后可再次调用。
-  - 使用 `Runtime` 时应由它统一驱动全部 `detail::Loop`。独立运行的 `detail::Loop::current()` 默认也绑定 `Coordinator::shared()`，因此能从同一共享协调域取走任务，但 `Runtime` 退出时只等待自己启动的 Worker（单测或定制场景可显式构造独立 `Coordinator` 注入 `Scheduler` 实现域隔离）。
+  - 使用 `Runtime` 时应由它统一驱动全部 `detail::Loop`。独立运行的 `detail::Loop::current()` 默认也绑定 `Coordinator::shared()`，可能取走同一组任务，但 `Runtime` 退出时只等待自己启动的 Worker。
 - **启动、停机与错误/异常传播**：
   - **启动屏障**：所有 Worker 先在所属线程准备 `Loop`（初始化 `epoll` 与 `eventfd`），随后在 `std::latch` 处同步。任一 Worker 初始化失败或线程创建抛异常时，会通知停止并确保已启动线程安全退出，入口协程帧随之回收。
   - **协作式停机与排空**：入口协程结束或任一 Worker 出错时请求停止并等待全部 Worker 退出；出错退出常驻循环的 Worker 只要 `loop.has_work()` 为真（含共享 `GlobalQueue`），会进入 `Drain` 模式将剩余任务收尾并销毁帧。
@@ -58,34 +65,29 @@ int main() {
 
 `Task<T>` 是惰性启动、仅可移动的协程任务，保持传入的 `T` 原样作为 `co_await` 结果类型：
 
-- **正交等待结果**：
-  - `co_await Task<T>` 原样返回 **`T`**（例如 `Task<>` 返回 `void`，`Task<int>` 直接返回 `int`，不可失败）；
-  - `co_await Task<util::Expected<T>>` 返回 **`util::Expected<T>`**（显式表达可失败/可取消协程）。
-- **前置契约与类型约束**：
-  - 对默认构造或已移走的空 `Task` 执行 `co_await` 属于前置条件违约（触发 `NEXIO_ASSERT`；而同步接口 `spawn(Task{})`、`Runtime::run(Task{})` 与 `when_any(Task{})` 仍返回 `Error::EmptyTask`）。
-  - `T`（以及 `Expected<T>` 内部的 `T`）必须为 `void` 或满足 `std::is_nothrow_move_constructible_v`，因为完成回调与 `when_any` 会无异常地移动结果。协程体内部抛出的异常不受此限制，会沿 `co_await` 链向父协程重抛。
-- **取消传递与返回契约（`skip_on_stop`）**：
-  - 所有被 `co_await` 的子协程均自动继承父协程的 `std::stop_token`；
-  - 若子协程为 `Task<util::Expected<U>>` 且在排队尚未首次恢复时收到取消信号，调度器直接跳过执行并填入 `Unexpected{Error::Cancelled}`；
-  - 若子协程为不可失败的裸 `Task<T>`，调度器仍会进入协程体以确保构造出合法的 `T`（协程内部若调用 `sleep_for` / `read` 等原语，仍会因继承了 `stop_token` 零阻塞立即收到 `Error::Cancelled`）。
+| 表达式 | 成功时得到 | 出错时的行为 |
+| --- | --- | --- |
+| `co_await task`，类型为 `Task<T>` | `T`，含 `void` | 协程抛出的异常会在等待处重抛 |
+| `co_await task`，类型为 `Task<util::Expected<T>>` | `util::Expected<T>` | 调用方检查返回的 `Expected` |
+| `co_await tcp::Socket::socket()` | `int` | 解包同步的 `Expected<int>`，失败时提前返回错误码 |
+| `co_awaits async::read(fd, buf, n)` | `std::size_t` | 等待异步操作并解包，失败时提前返回错误码 |
 
-#### 双重 `co_await`（`co_awaits`）短路原理
+最后两种写法要求当前协程返回 `Task<util::Expected<...>>`。`co_awaits` 是展开为 `co_await co_await` 的宏。第一步等待异步操作，第二步解包 `Expected`。普通 `Task<>` 也可以等待异步操作，需用单个 `co_await` 并自行检查结果。误用会触发编译期 `static_assert`。
 
-`TaskPromise<T>::await_transform` 仅在当前协程返回类型为 **`Task<util::Expected<...>>`** 时启用 `ExpectedAwaiter` 错误短路（在普通 `Task<void>` 或 `Task<T>` 内对 `Expected` 使用 `co_await` / `co_awaits` 会在编译期由 `static_assert` 直接拦截），实现了类似 Rust `?` 运算符的零异常错误传播：
+解包成功时无需再次挂起。失败时，`ExpectedAwaiter` 把错误码写入返回槽并标记 `ShortCircuited`。调度器随后通过完成回调销毁协程帧，局部 RAII 对象照常析构。
 
-- **成功路径（零挂起）**：`Expected` 有值时 `await_ready()` 返回 `true`，不触发挂起，直接解包为内部值（右值转发移动，支持只移类型；左值 `Expected<T>&` 保留引用语义；`Expected<>` 返回 `void`）。
-- **失败路径（自动短路 + RAII 清理）**：`Expected` 含错误码时 `await_suspend()` 将该错误码直接写入当前协程的返回槽并标记 `TaskState::ShortCircuited`，调度器不再恢复该协程，立即销毁当前协程帧（按逆序析构所有已构造的局部 RAII 对象）并把同一错误码返回给父协程。
-- **普通 vs 双重**：
-  - 对**不可失败协程 `Task<T>`**，写单重 **`co_await`** 直接得到 `T`；
-  - 对**同步返回 `util::Expected<T>`** 的函数（仅限在 `Task<Expected<...>>` 内），写单重 **`co_await`** 即可解包或短路；
-  - 对**异步可失败操作**（`Task<util::Expected<T>>`、`sleep_for`、`FdAwaiter`、`when_any` 等，其 `co_await` 结果本身是 `util::Expected<T>`），第一次 `co_await` 等待异步完成得到 `Expected`，第二次 `co_await` 对该 `Expected` 解包或短路。`task.hpp` 为此提供宏 `#define co_awaits co_await co_await`。
+- **所有权**　`Task` 只能移动。等待已命名的任务时写 `co_await std::move(task)`。不要等待空任务或重复等待同一任务。`spawn`、`Runtime::run` 和 `co_await when_any(...)` 会报告 `Error::EmptyTask`。
+- **结果类型**　`T` 和 `Expected<T>` 中的值类型须为 `void` 或可无异常移动构造。协程体仍可以抛出异常。
+- **取消**　直接等待的子任务继承父任务的停止令牌。首次运行前已取消的 `Task<Expected<T>>` 可以跳过执行并返回 `Cancelled`。直接等待的普通 `Task<T>` 仍会进入协程体构造返回值，其内部的 I/O 或定时器仍可报告取消。
 
 #### 用法示例
 
-**1. 普通 `co_await`：等待不可失败协程或短路同步 `Expected` 调用**
+以下是独立的函数片段，可放进应用代码中使用。需要运行时入口时，参考本页开头的 `main()`。
+
+**1. 用 `co_await` 等待普通任务，解包同步返回的 `Expected`**
 
 ```cpp
-#include <nexio/nexio.hpp>
+#include <nexio/async/task.hpp>
 #include <nexio/tcp/socket.hpp>
 #include <nexio/util/unique_fd.hpp>
 #include <cstdint>
@@ -96,20 +98,20 @@ async::Task<std::uint16_t> default_port() {
     co_return 8081;
 }
 
-async::Task<util::Expected<>> prepare_listener() {
+async::Task<util::Expected<util::UniqueFd>> prepare_listener() {
     const auto port = co_await default_port(); // 单重 co_await 直接得 uint16_t
     util::UniqueFd listener{co_await tcp::Socket::socket()};
     co_await tcp::Socket::set_reuse_addr(listener);
     co_await tcp::Socket::bind(listener, tcp::Address{port});
     co_await tcp::Socket::listen(listener);
-    co_return {};
+    co_return listener; // 调用方持有监听 fd，离开此函数后仍可接入连接
 }
 ```
 
-**2. 双重 `co_awaits`：串联可失败异步任务、I/O 与只移返回值**
+**2. 用 `co_awaits` 取得只能移动的结果**
 
 ```cpp
-#include <nexio/nexio.hpp>
+#include <nexio/async/task.hpp>
 #include <nexio/async/sleep.hpp>
 #include <chrono>
 #include <memory>
@@ -130,12 +132,12 @@ async::Task<util::Expected<int>> pipeline() {
 }
 ```
 
-**3. 配合 `when_any`：直接解包竞态结果**
+**3. 用 `when_any` 给读取操作设置超时**
 
 ```cpp
-#include <nexio/nexio.hpp>
 #include <nexio/async/io.hpp>
 #include <nexio/async/sleep.hpp>
+#include <nexio/async/when_any.hpp>
 #include <chrono>
 #include <cstddef>
 #include <variant>
@@ -145,7 +147,10 @@ using namespace std::chrono_literals;
 
 async::Task<util::Expected<std::size_t>>
 read_within(int fd, void *buf, std::size_t len, std::chrono::milliseconds timeout) {
-    // 上游取消或赢家返回错误时直接短路；成功时直接得到 std::variant
+    if (len == 0) {
+        co_return std::size_t{0};
+    }
+    // 上游取消或最先完成的操作返回错误时，直接向上传递错误。
     auto winner = co_awaits async::when_any(async::read(fd, buf, len),
                                             async::sleep_for(timeout));
     if (winner.index() == 1) {
@@ -155,17 +160,29 @@ read_within(int fd, void *buf, std::size_t len, std::chrono::milliseconds timeou
 }
 ```
 
-**4. 在 `Task<>` 错误边界处用单重 `co_await` 消化错误（编译期防误短路）**
+**4. 在 `Task<>` 中显式处理读写结果**
+
+下面的函数借用已连接的非阻塞 Socket，回显一次读到的字节。调用方负责 fd 生命周期与 `SIGPIPE` 处理。
 
 ```cpp
-async::Task<> handle_client(int fd) {
+#include <nexio/async/io.hpp>
+#include <nexio/util/logger.hpp>
+
+using namespace nexio;
+
+async::Task<> echo_once(int fd) {
     char buf[1024];
-    // Task<> 内禁止使用 co_awaits（编译期拦截），必须用单重 co_await 显式处理 Expected
     auto got = co_await async::read(fd, buf, sizeof(buf));
-    if (!got || *got == 0) {
+    if (!got) {
+        util::LOG_WARN("read failed: {}", got.error().message());
         co_return;
     }
-    (void)co_await async::write(fd, buf, *got);
+    if (*got == 0) {
+        co_return;
+    }
+    if (auto sent = co_await async::write(fd, buf, *got); !sent) {
+        util::LOG_WARN("write failed: {}", sent.error().message());
+    }
 }
 ```
 
@@ -180,11 +197,11 @@ async::Task<> handle_client(int fd) {
 
 `nexio::async::spawn(Task<T> task, std::stop_token token = {})` 将独立协程投递到当前线程的本地调度器：
 
-- **仅限本线程投递**：`spawn` 总是写入调用线程的本地队列，不支持从外部线程直接向其他线程投递（调度器在多 Worker 下会自动通过工作窃取平衡负载）。
+- **仅限本线程投递**：在运行中的任务内调用 `spawn`。它把任务投递给调用线程的调度器，不支持从外部线程直接向其他线程投递（调度器在多 Worker 下会自动通过工作窃取平衡负载）。
 - **空任务检查**：传入默认构造或已移走的空 `Task` 返回 `Error::EmptyTask`。
 - **与 `co_await` 子任务的差异**：
   1. **不自动继承停止令牌**：需要响应停机时，先通过 `co_await async::current_stop_token()` 获取当前协程令牌再显式传入 `spawn`。
-  2. **错误会拉停 Runtime**：独立根任务返回非 `Cancelled` 错误码（包括在内部对失败的 `Expected` 使用 `co_awaits` 短路）会被视为 Worker 故障并触发整个 `Runtime` 停机；连接级或业务级错误应在任务内部处理（参考 `net::Server::serve_client`）。
+  2. **错误会触发 Runtime 停机**：独立根任务返回非 `Cancelled` 错误码（包括在内部对失败的 `Expected` 使用 `co_awaits` 短路）会被视为 Worker 故障并触发整个 `Runtime` 停机；连接级或业务级错误应在任务内部处理（参考 `net::Server::serve_client`）。
   3. **异常不跨根任务传播**：独立 `spawn` 任务未捕获的异常会触发 `std::terminate()`。
 
 ### `when_any`
@@ -198,31 +215,33 @@ async::Task<> handle_client(int fd) {
   - 仅胜出分支的错误或异常会返回/重抛给调用方，其余分支在清理阶段产生的错误或异常会被丢弃。
 
 ```cpp
-#include <nexio/nexio.hpp>
 #include <nexio/async/sleep.hpp>
+#include <nexio/async/when_any.hpp>
 #include <chrono>
+#include <variant>
 
 using namespace nexio;
 using namespace std::chrono_literals;
 
-async::Task<int> fetch_primary();
-async::Task<int> fetch_backup();
+async::Task<util::Expected<int>> fetch(int value, std::chrono::milliseconds delay) {
+    co_awaits async::sleep_for(delay);
+    co_return value;
+}
 
 async::Task<util::Expected<int>> fetch_with_deadline() {
     // 支持嵌套与混合竞态：内层竞速两个任务，外层叠加总超时
-    auto raced = co_await async::when_any(
-        async::when_any(fetch_primary(), fetch_backup()),
+    auto raced = co_awaits async::when_any(
+        async::when_any(fetch(1, 20ms), fetch(2, 40ms)),
         async::sleep_for(5s));
-    if (!raced) {
-        co_return util::Unexpected{raced.error()};
-    }
-    if (raced->index() == 1) {
+    if (raced.index() == 1) {
         co_return util::Unexpected{util::make_error_code(util::Error::Timeout)};
     }
-    const auto &inner = std::get<0>(*raced);
+    const auto &inner = std::get<0>(raced);
     co_return inner.index() == 0 ? std::get<0>(inner) : std::get<1>(inner);
 }
 ```
+
+超时分支胜出后，`when_any` 会等其余分支退出才恢复调用方。耗时计算需要主动检查停止令牌，计时器不能强制中断阻塞调用。
 
 ### 异步 I/O（`FdAwaiter` / `async::read` / `async::write`）
 
@@ -231,8 +250,10 @@ async::Task<util::Expected<int>> fetch_with_deadline() {
 - **并发读写方案**：需要对同一底层 socket 同时进行异步读写时，使用 `net::Stream`，或自行通过 `fcntl(fd, F_DUPFD_CLOEXEC, 0)` 复制独立 fd 分别承担读和写。
 - **非阻塞与生命周期**：传入的 fd 必须已设置 `O_NONBLOCK`，且在等待完成或取消返回前不得关闭，否则 `EPOLL_CTL_DEL` 会失效并破坏等待清理。
 - **读写语义差异**：
-  - `async::read` 先等待可读事件，再执行一次 `::read`（取消时直接返回 `Error::Cancelled`，不消费内核缓冲区数据）；返回 `0` 表示对端 EOF。
+  - `async::read` 先等待可读事件，再执行 `::read`。对流式 Socket，读取长度大于零时返回 `0` 表示 EOF。当前实现即使长度为零也先等待可读，调用方可以像 `read_within` 那样提前返回。
   - `async::write` 先尝试直接 `::write`，遇到 `EAGAIN`/`EWOULDBLOCK` 再等待可写，循环写完 `nbytes`；若中途部分写入后遇到错误或取消，只返回错误码而不返回已写入字节数。需要缓冲写语义时请使用 `net::Stream`。
+
+- **信号处理**　`async::write` 直接调用 `::write`。如果 Socket 对端已断开或管道读端已关闭，默认的 `SIGPIPE` 处理可能结束进程。独立使用时由应用选择信号策略。如果应用决定在整个进程中忽略该信号，可在 `main()` 启动线程前调用 `std::signal(SIGPIPE, SIG_IGN)`（包含 `<csignal>`）。此后仍要检查 `EPIPE` 对应的 `util::Error::BrokenPipe`。`net::Server::start()` 已执行这项设置。
 
 ### 定时器（`sleep_for`）
 
@@ -244,7 +265,7 @@ async::Task<util::Expected<int>> fetch_with_deadline() {
 
 ### 内部事件循环（`detail::Loop`）
 
-`detail::Loop` 位于 `nexio::async::detail`（不经 `<nexio/nexio.hpp>` 对外导出），生产代码统一由 `Runtime::instance().run(...)` 内部驱动，仅在框架白盒单测中直接引入 `<nexio/async/loop.hpp>` 操作 `detail::Loop::current()`：
+`detail::Loop` 位于 `nexio::async::detail`（内部实现，可能经聚合头间接引入），生产代码统一由 `Runtime::instance().run(...)` 内部驱动，框架白盒测试可以直接引入 `<nexio/async/loop.hpp>` 操作 `detail::Loop::current()`：
 
 - `prepare()`：初始化当前线程的 `epoll` 与 `eventfd`，幂等；非所属线程调用或运行中重入返回 `Error::InvalidOperation`。
 - `run(stop)`：常驻驱动，收到 `stop` 后不再空等，按 `run_until_idle` 语义排空收尾。
@@ -258,115 +279,56 @@ async::Task<util::Expected<int>> fetch_with_deadline() {
 
 ## 内部调度与事件机制
 
-### 模块依赖拓扑
+### 线程与组件
 
-`nexio::async` 内部采用**单向分层 + 中介者（Mediator）集中编排**结构：`Reactor` 与 `Scheduler` 互不依赖、各司其职；跨线程共享状态统一收敛进 `Coordinator` 聚合根；`Idle` 通过 16 字节值类型 `Waker` 与底层 `eventfd` 解耦；外部与异步原语统一经 `Loop` 收口：
+每个 Worker 在所属线程驱动一个 [Loop](../include/nexio/async/loop.hpp)。Loop 从 Reactor 取出本轮就绪的任务，再交给 Scheduler 执行。多个 Worker 通过同一个 Coordinator 共享队列和唤醒状态。
 
-```
-  上层调用 / Runtime::Worker                     异步原语 (Task / spawn / when_any / FdAwaiter / sleep_for)
-              │                                                              │
-              │ 生命周期驱动 (run / drive_loop)                              │ current_scheduler / current_reactor 窄函数
-              ▼                                                              ▼
-┌──────────────────────────────────────────────────────────────────────────────────────────┐
-│                                 Loop (Facade & Mediator)                                 │
-│         对外暴露极简事件循环门面；对内作为唯一控制流中介编排 Reactor 与 Scheduler        │
-└─────────────────────────┬──────────────────────────────────────────────┬─────────────────┘
-                          │ (1) 排空取消 / 超时 / poll(timeout, ready)   │ (2) park 守卫 / wake_batch / run_ready
-                          ▼                                              ▼
-┌───────────────────────────────────────────────────┐  ┌───────────────────────────────────┐
-│                      Reactor                      │  │             Scheduler             │
-│  管理 Poller(epoll) · Timers · WaitId · 取消队列  │  │  run_next_ · pending_ · 256 预算  │
-│  仅产出就绪 TaskList，不反向依赖调度器与休眠状态  │  │  持有线程本地无锁环形 LocalQueue  │
-└─────────────────────────┬─────────────────────────┘  └─────────────────┬─────────────────┘
-                          │                                              │
-                          │ 导出无状态值类型                             │ 构造函数依赖注入 (默认 ::shared)
-                          ▼                                              ▼
-               ┌─────────────────────┐                 ┌───────────────────────────────────┐
-               │   Waker {fn, ctx}   │◀────────────────│      Coordinator (聚合根)         │
-               │ (底层写 wake_fd_)   │   唤醒休眠线程  │  ┌─────────────┐ ┌──────────────┐ │
-               └─────────────────────┘                 │  │ GlobalQueue │ │WorkerRegistry│ │
-                                                       │  └─────────────┘ └──────────────┘ │
-                                                       │  ┌──────────────────────────────┐ │
-                                                       │  │ Idle (搜索限流/休眠链) +     │ │
-                                                       │  │ ParkGuard (RAII 屏障与复查)  │ │
-                                                       │  └──────────────────────────────┘ │
-                                                       └───────────────────────────────────┘
+```text
+Runtime::Worker
+  └─ Loop
+      ├─ Reactor ──── Poller (epoll), timers, eventfd
+      └─ Scheduler ── run_next_, pending_, LocalQueue
+            └─ Coordinator (shared)
+                ├─ GlobalQueue
+                ├─ WorkerRegistry
+                └─ Idle ── Waker ──► eventfd
 ```
 
-- **单向无环依赖**：
-  - `Reactor` 只包含 `Poller`、`TaskList` 与 `Waker`，可脱离 `Loop` 与 `Scheduler` 独立实例化和测试。
-  - `Idle` 只保存和调用抽象 `Waker`，不感知 `epoll` 或 `eventfd` 系统调用。
-  - `GlobalQueue`、`WorkerRegistry`、`Idle` 不再暴露游离全局单例，统一由 `Coordinator` 托管生命周期（常规场景共用 `Coordinator::shared()`，测试或隔离场景可按需构造独立 `Coordinator` 注入 `Scheduler`）。
-  - `detail::Loop` 不对业务原语直接暴露友元，仅向同层的 `current_scheduler()`、`current_reactor()`、`drive_loop()` 三个窄入口函数授权，新增协程同步原语无需修改 `Loop`。
-
-### 核心组件与会话职责
-
-| 类型 | 职责 |
+| 组件 | 何时使用 |
 | --- | --- |
-| `Runtime::Worker` | 在所属线程准备并驱动 `Loop`，记录首个错误码与首个异常，出错时请求停止并按需 `Drain` 收尾。 |
-| `Coordinator` | 跨线程协调聚合根，统一持有 `GlobalQueue`、`WorkerRegistry` 与 `Idle`，提供工作窃取、两阶段休眠与唤醒通知。 |
-| `Scheduler::WorkerContext` | 在一次 `Loop` 驱动期间向所属 `Coordinator` 注册本地队列并绑定 `Idle::WorkerState`，析构时自动交接搜索名额并持写锁注销队列。 |
-| `Idle::WorkerState` / `ParkGuard` | 管理当前线程搜索状态；`ParkGuard` 以 RAII 方式封装阻塞前的休眠登记、`seq_cst` 屏障后共享工作复查及退出作用域时的自动 `unpark`。 |
+| [Runtime::Worker](../include/nexio/async/runtime.hpp) | 准备并驱动 Loop，记录错误或异常，触发停机和清理。 |
+| [Reactor](../include/nexio/async/reactor.hpp) | 登记 fd 和定时器，收集完成或被取消的等待，将就绪任务放入 `TaskList`。 |
+| [Scheduler](../include/nexio/async/scheduler.hpp) | 管理本地任务。每次进入 Loop 时，`WorkerContext` 注册本地队列，退出时归还搜索名额并注销队列。 |
+| [Coordinator](../include/nexio/async/coordinator.hpp) | 持有共享队列、Worker 注册表与休眠状态。默认使用 `Coordinator::shared()`，单测可以给 Scheduler 注入独立实例。 |
+| [Idle](../include/nexio/async/idle.hpp) | 维护休眠链表和搜索者数量。通过 `Waker` 唤醒线程，由 Reactor 负责写入 `eventfd`。 |
 
-### 端到端协作与单轮执行流程
+### 一轮事件循环
 
-#### 1. 启动挂载与原语接入（运行准备期）
+入口任务通过 `submit_initial` 放入调用线程的 `run_next_`，第一次执行在调用线程上。之后的每次恢复都可能迁移到其他 Worker。
 
-1. **原语侧提交与挂起**：
-   - `spawn` 通过 `detail::current_scheduler().submit(...)` 将独立根任务直接推入当前线程 `LocalQueue`；
-   - `co_await Task` 与 `when_any` 在 `await_suspend` 中调用 `current_scheduler().defer_child(...)`，先把子协程放入本地未公开链表 `pending_`，**暂不暴露给其他线程**；
-   - `FdAwaiter` 与 `sleep_for` 调用 `current_reactor().wait(...)`，分配单调递增的 64 位 `WaitId` 并向 `Poller` 或红黑树 `timers_` 注册等待记录。
-2. **Worker 注册上线**：
-   - `Loop::drive_prepared` 进入主循环前调用 `scheduler_.register_worker()` 创建 RAII `WorkerContext`，将本线程 `LocalQueue` 注册到 `Coordinator::workers()`；
-   - 注册完成的瞬间立即调用一次 `notify_batch()`，使 `Loop` 启动前预先 `spawn` 的任务能够立刻唤醒同伴 Worker 参与窃取；若由 `Runtime` 传入入口协程（`InitialTask`），则经 `submit_initial` 独占放入本线程 `run_next_`，确保入口协程首轮必在调用线程启动。
+1. **处理本地取消。** `drain_local_cancellations` 把已取消的等待放入 `io_ready`。只要已有就绪任务，本轮就不会阻塞。
+2. **计算等待时间。** 有其他 Worker 时，首轮先非阻塞探测。允许阻塞且没有就绪任务时，`next_timeout_ms()` 按最近的定时器计算超时。没有定时器时返回 `-1`。
+3. **登记休眠。** 当超时值非零时，`park` 将当前线程的 `Waker` 加入休眠链表。如果已没有搜索者，登记后要复查共享工作。发现任务时将超时改为零。
+4. **收集事件。** `Reactor::poll` 处理 fd 就绪、跨线程取消和到期定时器。离开轮询作用域时，`ParkGuard` 析构并自动调用 `unpark`。
+5. **发布就绪任务。** `wake_batch` 把 `io_ready` 中的任务标记为 `Ready` 并放入本地队列。即使轮询失败，已收集到的任务也会先入队，供停机时处理。
+6. **执行任务。** `run_ready` 每轮最多调度 256 次。预算用尽时，将 `run_next_` 中剩余的任务放回本地队列，下一轮重新轮询 I/O。
 
-#### 2. 单轮事件循环主流程（`Loop` 中介编排 6 步闭环）
+### 任务如何入队和恢复
 
-每一轮循环中，`Loop` 依次串联 `Reactor`、`Coordinator`（`ParkGuard`）与 `Scheduler`：
+- `spawn` 直接提交独立任务。`co_await Task` 与 `when_any` 在 `await_suspend` 中通过 `defer_child` 把子任务暂存到 `pending_`。
+- 父任务的 `resume()` 返回后，调度器先把已挂起的父任务标记为 `Waiting`，再调用 `publish_pending()`。这样即使其他线程立即取走子任务，子任务完成时也能安全地唤醒父任务。
+- 单个子任务或刚唤醒的父任务优先进入 `run_next_`。此位置连续使用 3 次且本地队列非空时，调度器优先从本地队列取任务。每调度 64 次也会优先检查一次全局队列。
+- `LocalQueue` 有 256 个槽。队满时通常移出 128 个任务到全局队列。若窃取者仍占用待复用的槽位，新任务直接进入全局队列。本地队空时从全局队列批量回填，最多取 128 个任务。具体队列实现见 [Util](./util.md#调度器底层并发队列)。
 
-```
-  Loop 主循环单轮 Tick
-   │
-   ├─► Step 1: reactor_.drain_local_cancellations(io_ready)
-   │           排空上一轮在同线程触发的取消等待；若 io_ready 非空则本轮禁止阻塞。
-   │
-   ├─► Step 2: 计算 should_block 与 timeout_ms
-   │           仅当允许等待、非多 Worker 首轮探测(initial_probe)、io_ready 为空且
-   │           !scheduler_.has_ready() 时，才调用 reactor_.next_timeout_ms() 计算阻塞时长；
-   │           否则强制 timeout_ms = 0（非阻塞快路径，直接跳过休眠登记）。
-   │
-   ├─► Step 3: 构造 ParkGuard（仅 timeout_ms != 0 时进入两阶段休眠）
-   │           将 reactor_.waker() 登记入 Idle 休眠链表；若当前线程是最后一个搜索者，
-   │           置 can_wake_ = true 并执行 seq_cst 屏障，随即复查 Coordinator::has_shared_work()；
-   │           若竞态窗口内已有新共享任务发布，guard.can_block() 返回 false，压回 timeout_ms = 0。
-   │
-   ├─► Step 4: reactor_.poll(timeout_ms, io_ready) + ~ParkGuard()
-   │           执行 epoll_wait(timeout_ms)，收集跨线程取消(wake_fd_)、就绪 fd 与到期定时器追加至 io_ready；
-   │           离开作用域时 ~ParkGuard() 自动执行 Idle::unpark() 恢复线程活跃/搜索状态。
-   │
-   ├─► Step 5: scheduler_.wake_batch(io_ready)
-   │           将本轮收集的就绪协程统一置为 Ready 并推入 LocalQueue（满队溢出半批至 GlobalQueue）；
-   │           即使 Step 4 轮询出错也会先行入队，确保 Drain 停机模式下已取消的协程帧仍被完整回收。
-   │
-   └─► Step 6: scheduler_.run_ready(context)
-               在 budget = 256 预算内循环取任务恢复执行；用尽预算后若 run_next_ 仍有滞留任务，
-               将其退回 LocalQueue 供同伴窃取，随后进入下一轮 Step 1 轮询 I/O，防止 I/O 饥饿。
-```
+### 工作窃取与唤醒
 
-#### 3. 调度优先级、延迟发布与跨线程扩散唤醒
+本地和全局都取不到任务时，`try_steal` 尝试从随机选出的一个同伴队列窃取。`try_search` 在 `searchers * 2 < worker_count` 时允许新搜索者加入。对于固定数量的 Worker，同时搜索的线程数最多为总数的一半向上取整。
 
-在 **Step 6（`Scheduler::run_ready`）** 内部，任务的获取、挂起发布与跨线程唤醒构成如下闭环：
+`Idle::WorkerState::prev_` 指向引用当前节点的指针，即链表头或前一节点的 `next_`。持有互斥锁时，`unlink()` 可以直接更新该指针，在常数时间内摘除任意休眠线程。
 
-1. **三层取任务优先级与防饥饿**：
-   - **全局周期抽查**：每连续调度 `global_queue_interval = 64` 次，优先从 `Coordinator::global()` 头部取 1 个任务，防止全局队列饥饿。
-   - **`run_next_` 接续快路径**：单个新子任务或刚完成唤醒的父任务优先写入单槽 `run_next_`，保持热缓存局部性；但连续命中达 `run_next_limit = 3` 次且 `LocalQueue` 非空时强制让出，改从 `LocalQueue` 取任务。
-   - **`LocalQueue` 与批量回填/溢出**：256 槽无锁环形队列以 64 位 `Cursors{steal, head}` 联合 CAS 保护窃取区间；本地队空时从 `GlobalQueue` 批量回填至多半批（128 个），本地队满时将半批溢出至 `GlobalQueue`。
-2. **父子协程延迟发布（消除跨线程提前销毁父帧竞态）**：
-   - 协程 `handle.resume()` 返回后，若未执行完毕且未触发 `co_awaits` 错误短路（`TaskState::ShortCircuited`），`Scheduler` **先将父协程状态置为 `TaskState::Waiting`，再调用 `publish_pending()`** 将 `pending_` 中暂存的子协程推入 `run_next_` 或 `LocalQueue` 并通知同伴。这样即便其他 Worker 瞬间偷走并跑完子任务，唤醒父协程时父帧也已安全处于 `Waiting` 态。
-3. **搜索限流与接力扩散唤醒（防惊群与防丢唤醒）**：
-   - **按需通知抑制**：`wake_batch()` 计算 `local_reserve = run_next_ ? 0 : 1`——若当前线程空闲且仅唤醒了 1 个 I/O 任务，留给本线程立即执行而不发跨线程通知；仅当全局队列非空或本地富余任务可被窃取时才调用 `Coordinator::notify_one()`。
-   - **Dekker 对称屏障防丢唤醒**：任务入队后的 `notify_one()` 先执行 `seq_cst` 屏障再读取 `can_wake_`，与 `ParkGuard` 休眠登记后的 `seq_cst` 屏障 + `has_shared_work()` 复查严格对称，从内存序上保证“发布方看到休眠者并调用 `Waker`”与“休眠者看到新任务并放弃阻塞”二者必居其一。
-   - **限流与接力**：无本地任务的 Worker 调用 `Coordinator::try_steal()` 时，`Idle::try_search()` 限制并发搜索线程数不超过总 Worker 数的一半（`searchers * 2 < worker_count`）；`notify_one()` 每次最多只摘除并经 `Waker` 唤醒 **1 个**休眠线程（同时为其预留搜索名额，期间抑制重复唤醒），待该线程成功窃取到任务调用 `finish_search()` 时，若仍有剩余休眠者且当前无其他搜索者，再自动接力唤醒下一个 Worker。
+- 发布任务后，`notify_one` 先执行 `seq_cst` 屏障，再检查 `can_wake_`。休眠侧在最后一个搜索者离开后打开唤醒标志，执行对应屏障，再复查队列，覆盖窃取失败到休眠登记之间的发布。
+- `wake_batch` 会为当前空闲线程留一个任务。有额外的本地工作或全局任务时才通知其他线程。
+- 一次通知最多唤醒一个休眠线程，并为它预留搜索名额。最后一个搜索者调用 `finish_search` 时，如果还有休眠线程，就会唤醒其中一个继续搜索。
 
 ### Reactor 与取消机制
 
@@ -382,7 +344,7 @@ async::Task<util::Expected<int>> fetch_with_deadline() {
 
 1. **不要跨 `co_await` 绑定线程状态**：多 Worker 下协程每次恢复都可能迁移线程，不要跨挂起点依赖 `thread_local` / 线程 ID，也不要持有跨越 `co_await` 的 `std::mutex`。
 2. **同一 fd 同一时刻只挂一个等待**：并发读写用 `net::Stream` 或 `F_DUPFD_CLOEXEC` 复制 fd；等待结束前不要关闭 fd。
-3. **显式管理独立 `spawn` 的令牌与错误**：需要随停机取消就显式传停止令牌；不希望单个后台任务拉停 `Runtime` 就自行消化错误和异常。
+3. **显式管理独立 `spawn` 的令牌与错误**：需要随停机取消时显式传入停止令牌。后台任务应在内部处理业务错误和异常。
 4. **不要将独立 `Loop` 与 `Runtime` 并发混用**：`Loop::current()` 与 `Runtime` 默认共享同一个 `Coordinator::shared()` 窃取域；使用 `Runtime` 时应交由它统一管理全部工作线程生命周期。
 
 ## 相关文档
