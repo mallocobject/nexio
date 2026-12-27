@@ -287,7 +287,7 @@ async::Task<util::Expected<int>> fetch_with_deadline() {
 Runtime::Worker
   └─ Loop
       ├─ Reactor ──── Poller (epoll), timers, eventfd
-      └─ Scheduler ── run_next_, pending_, LocalQueue
+      └─ Scheduler ── run_next_, pending_children_, pending_wait_, LocalQueue
             └─ Coordinator (shared)
                 ├─ GlobalQueue
                 ├─ WorkerRegistry
@@ -315,8 +315,15 @@ Runtime::Worker
 
 ### 任务如何入队和恢复
 
-- `spawn` 直接提交独立任务。`co_await Task` 与 `when_any` 在 `await_suspend` 中通过 `defer_child` 把子任务暂存到 `pending_`。
-- 父任务的 `resume()` 返回后，调度器先把已挂起的父任务标记为 `Waiting`，再调用 `publish_pending()`。这样即使其他线程立即取走子任务，子任务完成时也能安全地唤醒父任务。
+`spawn` 直接提交独立任务。当前任务挂起后，调度器等 `resume()` 返回，将任务标记为 `Waiting`，再调用 `publish_pending(task)`。每次挂起最多使用一种延迟发布方式。
+
+- `co_await Task` 和 `when_any` 通过 `defer_child` 将一个或多个**子任务**暂存到 `pending_children_`。发布后，其他 Worker 才能取走这些子任务。
+- 内部 Awaiter 可在 `await_suspend` 中调用 `current_scheduler().defer_wait(*this)` 登记一个**等待节点**，随后必须挂起。调度器借用该节点，发布时先清空 `pending_wait_`，再调用节点的 `commit_wait(TaskPromiseBase &task) noexcept`。
+
+`commit_wait` 必须在同一同步机制下复查条件并登记等待者。若通知已到达，可直接调用当前 Worker 的 `wake(task)`。节点对其他线程可见后，回调不能再访问节点或协程帧。具体等待原语负责保存通知、处理取消并保证只唤醒一次。
+
+### 就绪任务的调度顺序
+
 - 单个子任务或刚唤醒的父任务优先进入 `run_next_`。此位置连续使用 3 次且本地队列非空时，调度器优先从本地队列取任务。每调度 64 次也会优先检查一次全局队列。
 - `LocalQueue` 有 256 个槽。队满时通常移出 128 个任务到全局队列。若窃取者仍占用待复用的槽位，新任务直接进入全局队列。本地队空时从全局队列批量回填，最多取 128 个任务。具体队列实现见 [Util](./util.md#调度器底层并发队列)。
 

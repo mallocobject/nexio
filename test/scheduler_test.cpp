@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <barrier>
+#include <coroutine>
 #include <cstddef>
 #include <latch>
 #include <memory>
@@ -78,6 +79,62 @@ void test_same_round(Loop &loop) {
               loop.run_once() && loop.empty() && started == 1 &&
               children == 1 && finished == 1,
           "newly submitted child or woken parent missed the round");
+}
+
+struct WaitProbe {
+    std::size_t &commits;
+    bool notified{};
+
+    bool await_ready() const noexcept {
+        return false;
+    }
+
+    void await_suspend(std::coroutine_handle<>) noexcept {
+        async::detail::current_scheduler().defer_wait(*this);
+        // Only the first wait receives a notification before registration.
+        notified = commits == 0;
+    }
+
+    static async::Task<> notify(TaskPromiseBase &task) {
+        async::detail::current_scheduler().wake(task);
+        co_return;
+    }
+
+    void commit_wait(TaskPromiseBase &task) noexcept {
+        check(task.state == async::detail::TaskState::Waiting,
+              "registered before suspension");
+        ++commits;
+        if (notified) {
+            async::detail::current_scheduler().wake(task);
+            return;
+        }
+
+        // Join after the remote worker has resumed and destroyed this frame.
+        std::jthread([&task] {
+            check(async::spawn(notify(task)) &&
+                      Loop::current().run_until_idle(),
+                  "remote wake failed");
+        }).join();
+    }
+
+    void await_resume() const noexcept {
+    }
+};
+
+async::Task<> wait_sequence(std::size_t &commits, std::size_t &steps) {
+    co_await WaitProbe{commits};
+    ++steps;
+    co_await increment(steps);
+    co_await WaitProbe{commits};
+    ++steps;
+}
+
+void test_deferred_wait(Loop &loop) {
+    std::size_t commits = 0, steps = 0;
+    check(async::spawn(wait_sequence(commits, steps)) &&
+              loop.run_until_idle() && loop.empty() && commits == 2 &&
+              steps == 3,
+          "lost or repeated deferred wait");
 }
 
 void test_budget(Loop &loop) {
@@ -292,6 +349,7 @@ void run_scheduler_tests() {
     auto &loop = Loop::current();
     test_global_interval(loop);
     test_same_round(loop);
+    test_deferred_wait(loop);
     test_run_next(loop);
     test_budget(loop);
     std::jthread(test_retry, false).join();

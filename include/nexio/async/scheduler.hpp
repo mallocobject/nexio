@@ -8,6 +8,7 @@
 #include "nexio/util/logger.hpp"
 #include "nexio/util/noncopyable.hpp"
 #include <cstddef>
+#include <memory>
 #include <stop_token>
 #include <utility>
 
@@ -84,13 +85,27 @@ class Scheduler : util::noncopyable {
     defer_child(CoroutineFrame frame,
                 std::stop_token token,
                 TaskCompletion completion) noexcept {
+        NEXIO_ASSERT(!pending_wait_.commit, "cannot mix child and wait");
         if (!frame) [[unlikely]] {
             return util::Unexpected{
                 util::make_error_code(util::Error::EmptyTask)};
         }
         auto &task = bind_task(std::move(frame), std::move(token), completion);
-        pending_.push_back(task);
+        pending_children_.push_back(task);
         return {};
+    }
+
+    // 仅借用 waiter。await_suspend 调用 defer_wait 后必须挂起。
+    template <typename Waiter>
+    void defer_wait(Waiter &waiter) noexcept {
+        NEXIO_ASSERT(pending_children_.empty() && !pending_wait_.commit,
+                     "only one wait per suspension");
+        auto commit = [](TaskPromiseBase &task, void *context) noexcept {
+            auto &node = *static_cast<Waiter *>(context);
+            static_assert(noexcept(node.commit_wait(task)));
+            node.commit_wait(task);
+        };
+        pending_wait_ = {commit, std::addressof(waiter)};
     }
 
     void wake(TaskPromiseBase &task) noexcept {
@@ -205,15 +220,23 @@ class Scheduler : util::noncopyable {
         return task;
     }
 
-    void publish_pending() noexcept {
-        if (pending_.size() == 1) {
-            schedule_next(*pending_.pop_front());
-        } else if (!pending_.empty()) {
+    struct DeferredWait {
+        void (*commit)(TaskPromiseBase &, void *) noexcept;
+        void *context;
+    };
+
+    void publish_pending(TaskPromiseBase &task) noexcept {
+        if (pending_children_.size() == 1) {
+            schedule_next(*pending_children_.pop_front());
+        } else if (!pending_children_.empty()) {
             auto &global = coordinator_.global();
-            while (auto *child = pending_.pop_front()) {
+            while (auto *child = pending_children_.pop_front()) {
                 local_.push(*child, global);
             }
             notify_peers();
+        } else if (pending_wait_.commit) {
+            const auto [commit, context] = std::exchange(pending_wait_, {});
+            commit(task, context);
         }
     }
 
@@ -226,18 +249,20 @@ class Scheduler : util::noncopyable {
             if (!task.handle.done() &&
                 task.state != TaskState::ShortCircuited) {
                 task.state = TaskState::Waiting;
-                // 发布后其他线程可能立即销毁父帧。
-                publish_pending();
+                // 发布子任务或等待节点后，其他线程可能立即销毁当前帧。
+                publish_pending(task);
                 return {};
             }
         }
 
-        NEXIO_ASSERT(pending_.empty(), "deferred children require suspension");
+        NEXIO_ASSERT(pending_children_.empty() && !pending_wait_.commit,
+                     "deferred work requires suspension");
         const auto [complete, context] = task.completion;
         return complete(task, context);
     }
 
-    TaskList pending_;
+    TaskList pending_children_;
+    DeferredWait pending_wait_{};
     TaskPromiseBase *run_next_{nullptr};
     LocalQueue local_;
     Coordinator &coordinator_;
