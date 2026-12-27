@@ -1,4 +1,4 @@
-#include "nexio/async/loop.hpp"
+#include "nexio/async/runtime.hpp"
 #include "nexio/async/sleep.hpp"
 #include "nexio/async/task.hpp"
 #include "nexio/async/when_any.hpp"
@@ -11,12 +11,12 @@
 #include "nexio/tcp/socket.hpp"
 #include "nexio/util/expected.hpp"
 #include "nexio/util/unique_fd.hpp"
-#include <atomic>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdexcept>
@@ -24,6 +24,7 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <unistd.h>
@@ -31,8 +32,8 @@
 
 namespace {
 using namespace std::chrono_literals;
+using nexio::async::Runtime;
 using nexio::async::Task;
-using nexio::async::detail::Loop;
 using nexio::http::Request;
 using nexio::http::Response;
 using nexio::http::Server;
@@ -44,7 +45,9 @@ using nexio::tcp::Address;
 using nexio::tcp::Socket;
 using nexio::util::Error;
 using nexio::util::Expected;
+using nexio::util::make_error_code;
 using nexio::util::UniqueFd;
+using Reply = Task<Expected<Response>>;
 
 static_assert(std::is_nothrow_move_constructible_v<Response>);
 static_assert(std::is_nothrow_move_assignable_v<Response>);
@@ -65,12 +68,6 @@ T require(Expected<T> result) {
     return std::move(result).value();
 }
 
-void require(Expected<> result) {
-    if (!result) {
-        throw std::system_error(result.error());
-    }
-}
-
 struct SocketPair {
     Stream server;
     UniqueFd peer;
@@ -86,62 +83,30 @@ SocketPair make_pair() {
     return {require(Stream::create(std::move(server_fd))), std::move(peer_fd)};
 }
 
-std::string read_all_until_eof(int fd, int timeout_ms = 3000) {
+// 不指定标记时一直读到 EOF。
+std::string read_until(int fd, std::string_view marker = {}) {
     std::string out;
     char buf[4096];
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(timeout_ms);
-    while (true) {
-        const auto remaining =
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                deadline - std::chrono::steady_clock::now())
-                .count();
-        check(remaining > 0, "timed out reading until EOF");
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    while (marker.empty() || !out.contains(marker)) {
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        check(remaining > 0ms, "timed out reading response");
         pollfd pfd{fd, POLLIN, 0};
-        const int rc = ::poll(&pfd, 1, static_cast<int>(remaining));
+        const int rc = ::poll(&pfd, 1, static_cast<int>(remaining.count()));
+        if (rc < 0 && errno == EINTR) {
+            continue;
+        }
         check(rc == 1, "poll failed waiting for peer data");
         const ssize_t n = ::read(fd, buf, sizeof(buf));
         if (n > 0) {
             out.append(buf, static_cast<std::size_t>(n));
-            continue;
-        }
-        if (n == 0) {
-            return out;
-        }
-        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
-            continue;
-        }
-        throw std::runtime_error("read failed");
-    }
-}
-
-std::string
-read_until_contains(int fd, std::string_view marker, int timeout_ms = 3000) {
-    std::string out;
-    char buf[4096];
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(timeout_ms);
-    while (out.find(marker) == std::string::npos) {
-        const auto remaining =
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                deadline - std::chrono::steady_clock::now())
-                .count();
-        check(remaining > 0, "timed out waiting for marker");
-        pollfd pfd{fd, POLLIN, 0};
-        const int rc = ::poll(&pfd, 1, static_cast<int>(remaining));
-        check(rc == 1, "poll failed waiting for marker");
-        const ssize_t n = ::read(fd, buf, sizeof(buf));
-        if (n > 0) {
-            out.append(buf, static_cast<std::size_t>(n));
-            continue;
-        }
-        if (n == 0) {
+        } else if (n == 0) {
+            check(marker.empty(), "EOF before response marker");
             break;
+        } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+            throw std::runtime_error("read failed");
         }
-        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
-            continue;
-        }
-        throw std::runtime_error("read failed");
     }
     return out;
 }
@@ -226,6 +191,12 @@ void test_response_headers_and_mode_switch() {
           "clear must reset stream_handler");
 }
 
+// 将 Stream 移入入口任务，任务结束时两个 fd 随协程帧一起释放。
+Task<>
+send_response(Stream stream, Response &response, Expected<bool> &result) {
+    result = co_await Sender::send(stream, response);
+}
+
 void test_sse_writer_framing_and_validation() {
     auto pair = make_pair();
     Expected<bool> send_result;
@@ -252,17 +223,14 @@ void test_sse_writer_framing_and_validation() {
             auto bad_id_nl = co_await sse.send_event("ok", "x", "1\r2");
             auto bad_id_nul =
                 co_await sse.send_event("ok", "x", std::string_view{"1\0x", 3});
-            check(!bad_event &&
-                      bad_event.error() ==
-                          nexio::util::make_error_code(Error::InvalidOperation),
+            check(!bad_event && bad_event.error() ==
+                                    make_error_code(Error::InvalidOperation),
                   "event with newline must fail");
-            check(!bad_id_nl &&
-                      bad_id_nl.error() ==
-                          nexio::util::make_error_code(Error::InvalidOperation),
+            check(!bad_id_nl && bad_id_nl.error() ==
+                                    make_error_code(Error::InvalidOperation),
                   "id with newline must fail");
-            check(!bad_id_nul &&
-                      bad_id_nul.error() ==
-                          nexio::util::make_error_code(Error::InvalidOperation),
+            check(!bad_id_nul && bad_id_nul.error() ==
+                                     make_error_code(Error::InvalidOperation),
                   "id with NUL must fail");
 
             // 显式 finish 幂等，之后再次写入必须拒绝。
@@ -270,31 +238,24 @@ void test_sse_writer_framing_and_validation() {
             co_awaits sse.finish();
             auto after_finish = co_await sse.send_data("late");
             auto chunk_after_finish = co_await sse.write_chunk("late");
-            check(!after_finish &&
-                      after_finish.error() ==
-                          nexio::util::make_error_code(Error::InvalidOperation),
+            check(!after_finish && after_finish.error() ==
+                                       make_error_code(Error::InvalidOperation),
                   "send_data after finish must fail");
             check(!chunk_after_finish &&
                       chunk_after_finish.error() ==
-                          nexio::util::make_error_code(Error::InvalidOperation),
+                          make_error_code(Error::InvalidOperation),
                   "write_chunk after finish must fail");
             finished_checks_ok = sse.finished() && !sse.should_close();
             co_return {};
         });
 
-    auto runner = [&]() -> Task<> {
-        send_result = co_await Sender::send(pair.server, res);
-        pair.server.read_fd.reset();
-        pair.server.write_fd.reset();
-    };
-
-    require(nexio::async::spawn(runner()));
-    require(Loop::current().run_until_idle());
+    require(Runtime::instance().run(
+        send_response(std::move(pair.server), res, send_result)));
 
     check(finished_checks_ok, "writer finish state check failed");
     check(send_result && *send_result, "normal SSE should allow keep-alive");
 
-    const auto raw = read_all_until_eof(pair.peer.get());
+    const auto raw = read_until(pair.peer.get());
     const auto sep = raw.find("\r\n\r\n");
     check(sep != std::string::npos, "missing HTTP header separator");
     const auto head = raw.substr(0, sep + 4);
@@ -321,24 +282,17 @@ void test_mid_stream_error_omits_zero_chunk() {
 
     auto res = Response{}.with_sse([](SseWriter &sse) -> Task<Expected<>> {
         co_awaits sse.send_data("part-1");
-        co_return nexio::util::Unexpected{
-            nexio::util::make_error_code(Error::BrokenPipe)};
+        co_return nexio::util::Unexpected{make_error_code(Error::BrokenPipe)};
     });
 
-    auto runner = [&]() -> Task<> {
-        send_result = co_await Sender::send(pair.server, res);
-        pair.server.read_fd.reset();
-        pair.server.write_fd.reset();
-    };
+    require(Runtime::instance().run(
+        send_response(std::move(pair.server), res, send_result)));
 
-    require(nexio::async::spawn(runner()));
-    require(Loop::current().run_until_idle());
-
-    check(!send_result && send_result.error() ==
-                              nexio::util::make_error_code(Error::BrokenPipe),
+    check(!send_result &&
+              send_result.error() == make_error_code(Error::BrokenPipe),
           "stream handler error must propagate");
 
-    const auto raw = read_all_until_eof(pair.peer.get());
+    const auto raw = read_until(pair.peer.get());
     const auto sep = raw.find("\r\n\r\n");
     check(sep != std::string::npos, "missing header separator");
     const auto chunked = raw.substr(sep + 4);
@@ -355,22 +309,13 @@ void test_wait_disconnect_with_when_any() {
     auto res = Response{}.keep_alive(true).with_sse(
         [&](SseWriter &sse) -> Task<Expected<>> {
             co_awaits sse.send_data("first");
-            auto raced = co_await nexio::async::when_any(
+            auto raced = co_awaits nexio::async::when_any(
                 nexio::async::sleep_for(5s), sse.wait_disconnect());
-            if (!raced) {
-                co_return nexio::util::Unexpected{raced.error()};
-            }
-            saw_disconnect = (raced->index() == 1);
+            saw_disconnect = raced.index() == 1;
             writer_marked_disconnected =
                 sse.disconnected() && sse.should_close();
             co_return {};
         });
-
-    auto server_task = [&]() -> Task<> {
-        send_result = co_await Sender::send(pair.server, res);
-        pair.server.read_fd.reset();
-        pair.server.write_fd.reset();
-    };
 
     auto peer_task = [&]() -> Task<> {
         co_await nexio::async::sleep_for(20ms);
@@ -380,9 +325,13 @@ void test_wait_disconnect_with_when_any() {
         pair.peer.reset();
     };
 
-    require(nexio::async::spawn(server_task()));
-    require(nexio::async::spawn(peer_task()));
-    require(Loop::current().run_until_idle());
+    auto run = [&]() -> Task<Expected<>> {
+        auto token = co_await nexio::async::current_stop_token();
+        co_await nexio::async::spawn(peer_task(), token);
+        co_await send_response(std::move(pair.server), res, send_result);
+        co_return {};
+    };
+    require(Runtime::instance().run(run()));
 
     check(saw_disconnect && writer_marked_disconnected,
           "wait_disconnect did not trigger on peer close");
@@ -413,6 +362,43 @@ UniqueFd connect_loopback(std::uint16_t port) {
     throw std::runtime_error("timed out connecting to test HTTP server");
 }
 
+Reply ping(const Request &) {
+    co_return Response{}
+        .with_status(200)
+        .content_type("text/plain")
+        .with_body("pong");
+}
+
+Reply chat(const Request &req) {
+    if (req.body.empty()) {
+        co_return Response{}
+            .with_status(400)
+            .content_type("application/json")
+            .with_body(R"({"error":"empty"})");
+    }
+    co_return Response{}.with_sse(
+        [prompt = req.body](SseWriter &sse) -> Task<Expected<>> {
+            co_awaits sse.send_comment("start");
+            co_awaits sse.send_event("token", prompt, "1");
+            co_awaits sse.send_data("[DONE]");
+            co_return {};
+        });
+}
+
+auto notify_disconnect(int fd) {
+    return [fd](const Request &) -> Reply {
+        co_return Response{}.with_sse([fd](SseWriter &sse) -> Task<Expected<>> {
+            co_awaits sse.send_data("ready");
+            auto winner = co_awaits nexio::async::when_any(
+                nexio::async::sleep_for(10s), sse.wait_disconnect());
+            if (winner.index() == 1) {
+                (void)::write(fd, "D", 1);
+            }
+            co_return {};
+        });
+    };
+}
+
 void test_http_server_sse_end_to_end() {
     const std::uint16_t port = pick_free_port();
     int notify_pipe[2]{-1, -1};
@@ -426,54 +412,11 @@ void test_http_server_sse_end_to_end() {
         ::close(notify_pipe[0]);
         const int notify_wr = notify_pipe[1];
         auto &server = Server::server();
-        auto result =
-            server
-                .get("/ping",
-                     [](const Request &) -> Task<Expected<Response>> {
-                         co_return Response{}
-                             .with_status(200)
-                             .content_type("text/plain")
-                             .with_body("pong");
-                     })
-                .post("/v1/chat",
-                      [](const Request &req) -> Task<Expected<Response>> {
-                          if (req.body.empty()) {
-                              co_return Response{}
-                                  .with_status(400)
-                                  .content_type("application/json")
-                                  .with_body(R"({"error":"empty"})");
-                          }
-                          std::string prompt = req.body;
-                          co_return Response{}.with_sse(
-                              [prompt = std::move(prompt)](
-                                  SseWriter &sse) -> Task<Expected<>> {
-                                  co_awaits sse.send_comment("start");
-                                  co_awaits sse.send_event(
-                                      "token", prompt, "1");
-                                  co_awaits sse.send_data("[DONE]");
-                                  co_return {};
-                              });
-                      })
-                .get("/stream-cancel",
-                     [notify_wr](const Request &) -> Task<Expected<Response>> {
-                         co_return Response{}.with_sse(
-                             [notify_wr](SseWriter &sse) -> Task<Expected<>> {
-                                 co_awaits sse.send_data("ready");
-                                 auto raced = co_await nexio::async::when_any(
-                                     nexio::async::sleep_for(10s),
-                                     sse.wait_disconnect());
-                                 if (raced && raced->index() == 1) {
-                                     const char mark = 'D';
-                                     if (::write(notify_wr, &mark, 1) != 1) {
-                                         co_return {};
-                                     }
-                                 }
-                                 co_return {};
-                             });
-                     })
-                .listen("127.0.0.1", port)
-                .loop(2)
-                .start();
+        server.get("/ping", ping)
+            .post("/v1/chat", chat)
+            .get("/stream-cancel", notify_disconnect(notify_wr))
+            .listen("127.0.0.1", port);
+        auto result = Runtime::instance().run(server.serve(), 2);
         ::close(notify_wr);
         ::_exit(result ? 0 : 1);
     }
@@ -488,7 +431,7 @@ void test_http_server_sse_end_to_end() {
     };
 
     try {
-        // 1. POST 空 body 走普通 400 JSON 错误返回，随后同一 keep-alive 连接发
+        // POST 空 body 走普通 400 JSON 错误返回，随后同一 keep-alive 连接发
         // POST SSE，再复用发 GET /ping。
         {
             UniqueFd client = connect_loopback(port);
@@ -499,7 +442,7 @@ void test_http_server_sse_end_to_end() {
                       "Content-Length: 0\r\n"
                       "Connection: keep-alive\r\n\r\n");
             const auto err_resp =
-                read_until_contains(client.get(), R"({"error":"empty"})");
+                read_until(client.get(), R"({"error":"empty"})");
             check(err_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
                   "empty body should return 400");
 
@@ -511,8 +454,7 @@ void test_http_server_sse_end_to_end() {
                                         "\r\nConnection: keep-alive\r\n\r\n" +
                                         std::string{payload};
             write_all(client.get(), sse_req);
-            const auto sse_raw =
-                read_until_contains(client.get(), "\r\n0\r\n\r\n");
+            const auto sse_raw = read_until(client.get(), "\r\n0\r\n\r\n");
             const auto sep = sse_raw.find("\r\n\r\n");
             check(sep != std::string::npos, "missing SSE header separator");
             const auto sse_head = sse_raw.substr(0, sep + 4);
@@ -536,7 +478,7 @@ void test_http_server_sse_end_to_end() {
                       "GET /ping HTTP/1.1\r\n"
                       "Host: localhost\r\n"
                       "Connection: close\r\n\r\n");
-            const auto ping_raw = read_all_until_eof(client.get());
+            const auto ping_raw = read_until(client.get());
             check(ping_raw.starts_with("HTTP/1.1 200 OK\r\n") &&
                       ping_raw.ends_with("\r\n\r\npong"),
                   "keep-alive reuse after SSE failed");
@@ -551,7 +493,7 @@ void test_http_server_sse_end_to_end() {
                       "3;tag=first\r\nhel\r\n2\r\nlo\r\n0\r\nX-End: yes\r\n\r\n"
                       "GET /ping HTTP/1.1\r\nHost: localhost\r\n"
                       "Connection: close\r\n\r\n");
-            const auto raw = read_all_until_eof(client.get());
+            const auto raw = read_until(client.get());
             check(raw.starts_with("HTTP/1.1 200 OK\r\n") &&
                       raw.contains("data: hello\n\n") &&
                       raw.contains("\r\n0\r\n\r\nHTTP/1.1 200 OK\r\n") &&
@@ -567,12 +509,7 @@ void test_http_server_sse_end_to_end() {
                       "GET /stream-cancel HTTP/1.1\r\n"
                       "Host: localhost\r\n"
                       "Connection: keep-alive\r\n\r\n");
-            const auto first =
-                read_until_contains(client.get(), "data: ready\n\n");
-            check(first.find("data: ready\n\n") != std::string::npos,
-                  "did not receive initial SSE chunk");
-
-            // 主动断开客户端连接。
+            read_until(client.get(), "data: ready\n\n");
             client.reset();
 
             pollfd pfd{notify_rd.get(), POLLIN, 0};

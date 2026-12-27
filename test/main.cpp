@@ -1,4 +1,5 @@
 #include <chrono>
+#include <nexio/async/runtime.hpp>
 #include <nexio/async/sleep.hpp>
 #include <nexio/async/when_any.hpp>
 #include <nexio/http/server.hpp>
@@ -42,15 +43,16 @@ Reply chat(const http::Request &req) {
             co_return {};
         });
 }
+
+async::Task<util::Expected<>> gateway_main() {
+    auto &server = http::Server::server();
+    server.get("/", hello).post("/v1/chat", chat).listen(8081);
+    co_return co_await server.serve();
+}
 } // namespace
 
 int main() {
-    auto result = nexio::http::Server::server()
-                      .get("/", hello)
-                      .post("/v1/chat", chat)
-                      .listen(8081)
-                      .loop(4)
-                      .start();
+    auto result = nexio::async::Runtime::instance().run(gateway_main(), 4);
     if (!result) {
         nexio::util::LOG_ERROR("server failed: {}", result.error().message());
         return 1;

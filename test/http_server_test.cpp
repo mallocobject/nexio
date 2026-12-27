@@ -1,20 +1,24 @@
-#include "nexio/async/loop.hpp"
+#include "nexio/async/runtime.hpp"
 #include "nexio/http/server.hpp"
 #include <cstdio>
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <sys/wait.h>
 #include <type_traits>
 #include <unistd.h>
 #include <utility>
 
 namespace {
+using nexio::async::Runtime;
+using nexio::async::Task;
 using nexio::http::Request;
 using nexio::http::Response;
 using nexio::http::Server;
 using nexio::util::Error;
-using Reply = nexio::async::Task<nexio::util::Expected<Response>>;
+using nexio::util::Expected;
+using Reply = Task<Expected<Response>>;
 using Handler = std::function<Reply(const Request &)>;
 
 static_assert(!std::is_default_constructible_v<Server>);
@@ -28,9 +32,9 @@ void check(bool ok, const char *message) {
 }
 
 void expect_error(Server &server, Error expected) {
-    const auto result = server.start();
-    check(!result && result.error() == nexio::util::make_error_code(expected),
-          "start() did not return the first configuration error");
+    const auto served = Runtime::instance().run(server.serve());
+    check(!served && served.error() == nexio::util::make_error_code(expected),
+          "serve() did not return the first configuration error");
 }
 
 Reply ok(const Request &) {
@@ -65,8 +69,7 @@ void test_chaining() {
     };
     auto &configured = server.get("/users/:id", handler)
                            .post("/users/:id", ok)
-                           .get("/users/:id", ok)
-                           .loop(1);
+                           .get("/users/:id", ok);
     check(&configured == &server && &server == &Server::server() && handler,
           "chain moved the server or lvalue handler");
     // 通过后续配置错误确认前面的注册全部成功，无需启动监听。
@@ -98,27 +101,17 @@ void test_bad_address_error() {
                  Error::InvalidAddress);
 }
 
-void test_router_path_normalization() {
-    using nexio::http::detail::Router;
-    Router router;
-    check(router.add("GET",
-                     "/",
-                     [](const Request &req) -> Reply {
-                         co_return Response{}.with_status(200).with_body(
-                             "root:" + req.url_path);
-                     }) &&
-              router.add("GET",
-                         "/admin",
-                         [](const Request &req) -> Reply {
-                             co_return Response{}.with_status(200).with_body(
-                                 "admin:" + req.url_path);
-                         }) &&
-              router.add("GET",
-                         "/public/*",
-                         [](const Request &req) -> Reply {
-                             co_return Response{}.with_status(200).with_body(
-                                 "public:" + req.url_path);
-                         }) &&
+Task<> test_router_path_normalization() {
+    nexio::http::detail::Router router;
+    auto echo_path = [](std::string prefix) {
+        return [prefix = std::move(prefix)](const Request &req) -> Reply {
+            co_return Response{}.with_status(200).with_body(prefix +
+                                                            req.url_path);
+        };
+    };
+    check(router.add("GET", "/", echo_path("root:")) &&
+              router.add("GET", "/admin", echo_path("admin:")) &&
+              router.add("GET", "/public/*", echo_path("public:")) &&
               router.add("GET",
                          "/files/:name",
                          [](const Request &req) -> Reply {
@@ -128,49 +121,32 @@ void test_router_path_normalization() {
                          }),
           "router setup failed");
 
-    auto run_dispatch = [&](std::string raw_path) {
+    const struct {
+        const char *path;
+        std::string_view normalized;
+        std::string_view body;
+    } cases[]{
+        {"/public/../admin", "/admin", "admin:/admin"},
+        {"/public/../../etc/passwd", "/etc/passwd", "Not Found"},
+        {"/../../", "/", "root:/"},
+        {"/public/./a//b/../c/", "/public/a/c", "public:/public/a/c"},
+        {"/files/..hidden", "/files/..hidden", "..hidden|/files/..hidden"},
+        {"/files/.../", "/files/...", "...|/files/..."},
+    };
+    for (const auto &[path, normalized, body] : cases) {
         Request req;
         req.method = "GET";
-        req.url_path = std::move(raw_path);
-        nexio::util::Expected<Response> out;
-        auto task = [&]() -> nexio::async::Task<> {
-            out = co_await router.dispatch(req);
-        };
-        auto spawned = nexio::async::spawn(task());
-        check(static_cast<bool>(spawned), "spawn failed");
-        auto ran = nexio::async::detail::Loop::current().run_until_idle();
-        check(static_cast<bool>(ran), "loop run failed");
-        check(static_cast<bool>(out), "dispatch returned error");
-        return std::pair{std::move(req.url_path), std::move(out->body)};
-    };
-
-    auto [p1, b1] = run_dispatch("/public/../admin");
-    check(p1 == "/admin" && b1 == "admin:/admin",
-          "traversal bypassed /public/* instead of routing to /admin");
-
-    auto [p2, b2] = run_dispatch("/public/../../etc/passwd");
-    check(p2 == "/etc/passwd" && b2 == "Not Found",
-          "parent traversal escaped root or matched /public/*");
-
-    auto [p3, b3] = run_dispatch("/../../");
-    check(p3 == "/" && b3 == "root:/", "root clamping failed");
-
-    auto [p4, b4] = run_dispatch("/public/./a//b/../c/");
-    check(p4 == "/public/a/c" && b4 == "public:/public/a/c",
-          "dot and slash normalization failed");
-
-    auto [p5, b5] = run_dispatch("/files/..hidden");
-    check(p5 == "/files/..hidden" && b5 == "..hidden|/files/..hidden",
-          "segment starting with dots was corrupted");
-
-    auto [p6, b6] = run_dispatch("/files/.../");
-    check(p6 == "/files/..." && b6 == "...|/files/...",
-          "triple-dot segment was corrupted");
+        req.url_path = path;
+        auto response = co_await router.dispatch(req);
+        check(response && req.url_path == normalized && response->body == body,
+              path);
+    }
 }
 } // namespace
 
 int main() {
-    test_router_path_normalization();
+    check(Runtime::instance().run(test_router_path_normalization()).has_value(),
+          "router test runtime failed");
     run_isolated(test_chaining);
     run_isolated(test_conflict_error);
     run_isolated(test_invalid_wildcard_error);

@@ -75,6 +75,8 @@ curl --http1.1 -sS -N -H 'Transfer-Encoding: chunked' -H 'Expect:' \
 
 空正文会收到普通的 `400` JSON 响应。按 `Ctrl+C` 停止示例服务。更多示例见 [HTTP 路由、文件和 SSE](docs/http.md)。
 
+示例在 `gateway_main()` 中配置路由并等待 `server.serve()`，由 `Runtime::instance().run(gateway_main(), 4)` 启动。也可以用 [`server.serve()`](docs/net.md#在已有运行时中启动服务) 将监听任务与其他协程放入同一个 `when_any`。
+
 ## 接入项目
 
 ### 直接编译
@@ -144,16 +146,16 @@ target_compile_features(app PRIVATE cxx_std_23)
 
 可用 `#include <nexio/nexio.hpp>` 引入全部公开接口。调度器、工作窃取队列和事件循环的协作过程见 [运行时内部设计](docs/async.md#内部调度与事件机制)。
 
-**信号处理**　`net::Server::start()` 会为整个进程忽略 `SIGPIPE`，HTTP 服务继承这一行为。独立使用 `async::write`、`Stream` 或 `send_file` 时，应用需要自行决定如何处理 `SIGPIPE`。
+**信号处理**　`net::Server::serve()` 会为整个进程忽略 `SIGPIPE`，HTTP 服务继承这一行为。独立使用 `async::write`、`Stream` 或 `send_file` 时，应用需要自行决定如何处理 `SIGPIPE`。
 
 ## 运行测试
 
-在 Bash 中直接运行测试程序。下面的命令会在任一程序失败时停止，`sse_test` 需要本地回环网络。
+在 Bash 中直接运行测试程序。下面的命令会在任一程序失败时停止，`server_test` 和 `sse_test` 需要本地回环网络。
 
 ```bash
 cmake --preset debug
 tests=(runtime_test ready_queue_test cancel_test expected_await_test
-       when_any_test http_request_test http_server_test sse_test)
+       when_any_test server_test http_request_test http_server_test sse_test)
 cmake --build --preset debug --target "${tests[@]}" && (
     for name in "${tests[@]}"; do
         "./build/debug/test/$name" || exit 1

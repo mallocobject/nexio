@@ -59,7 +59,7 @@ int main() {
   - **启动屏障**：所有 Worker 先在所属线程准备 `Loop`（初始化 `epoll` 与 `eventfd`），随后在 `std::latch` 处同步。任一 Worker 初始化失败或线程创建抛异常时，会通知停止并确保已启动线程安全退出，入口协程帧随之回收。
   - **协作式停机与排空**：入口协程结束或任一 Worker 出错时请求停止并等待全部 Worker 退出；出错退出常驻循环的 Worker 只要 `loop.has_work()` 为真（含共享 `GlobalQueue`），会进入 `Drain` 模式将剩余任务收尾并销毁帧。
   - **返回值与异常**：`run` 返回 `util::Expected<>`（不返回入口协程的成功值，仅传递错误码；`Error::Cancelled` 按正常收尾处理）。入口协程未捕获异常、线程创建异常和 Worker 内部异常会在回收全部工作线程后向调用方重新抛出（优先抛出入口协程异常）。
-- **HTTP 服务接入**：`http::Server` 通过 `server.loop(4).start()` 复用同一个 `Runtime`，只创建一个监听 socket，监听协程与连接协程均可在各 Worker 间迁移。
+- **HTTP 服务接入**：单独运行服务时可直接调用 `Runtime::instance().run(server.serve(), 4)`。在入口协程中可以用 [`server.serve()`](./net.md#在已有运行时中启动服务) 与其他任务组合，工作线程数由外层 `Runtime::run` 指定。
 
 ### `Task<T>` 与 `co_awaits` 错误短路机制
 
@@ -253,7 +253,7 @@ async::Task<util::Expected<int>> fetch_with_deadline() {
   - `async::read` 先等待可读事件，再执行 `::read`。对流式 Socket，读取长度大于零时返回 `0` 表示 EOF。当前实现即使长度为零也先等待可读，调用方可以像 `read_within` 那样提前返回。
   - `async::write` 先尝试直接 `::write`，遇到 `EAGAIN`/`EWOULDBLOCK` 再等待可写，循环写完 `nbytes`；若中途部分写入后遇到错误或取消，只返回错误码而不返回已写入字节数。需要缓冲写语义时请使用 `net::Stream`。
 
-- **信号处理**　`async::write` 直接调用 `::write`。如果 Socket 对端已断开或管道读端已关闭，默认的 `SIGPIPE` 处理可能结束进程。独立使用时由应用选择信号策略。如果应用决定在整个进程中忽略该信号，可在 `main()` 启动线程前调用 `std::signal(SIGPIPE, SIG_IGN)`（包含 `<csignal>`）。此后仍要检查 `EPIPE` 对应的 `util::Error::BrokenPipe`。`net::Server::start()` 已执行这项设置。
+- **信号处理**　`async::write` 直接调用 `::write`。如果 Socket 对端已断开或管道读端已关闭，默认的 `SIGPIPE` 处理可能结束进程。独立使用时由应用选择信号策略。如果应用决定在整个进程中忽略该信号，可在 `main()` 启动线程前调用 `std::signal(SIGPIPE, SIG_IGN)`（包含 `<csignal>`）。此后仍要检查 `EPIPE` 对应的 `util::Error::BrokenPipe`。`net::Server::serve()` 会在监听成功后执行这项设置。
 
 ### 定时器（`sleep_for`）
 

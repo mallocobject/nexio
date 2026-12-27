@@ -1,5 +1,6 @@
 #include "nexio/async/loop.hpp"
 #include "nexio/async/poller.hpp"
+#include "nexio/async/runtime.hpp"
 #include "nexio/async/when_any.hpp"
 #include "nexio/net/server.hpp"
 #include "nexio/util/expected.hpp"
@@ -7,7 +8,9 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <fcntl.h>
 #include <filesystem>
 #include <iterator>
 #include <mutex>
@@ -19,17 +22,23 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <system_error>
 #include <thread>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace {
+using nexio::async::Runtime;
 using nexio::async::Task;
 using nexio::async::detail::Loop;
 using nexio::net::Server;
 using nexio::net::Stream;
 using nexio::tcp::Address;
 using nexio::tcp::Socket;
+using nexio::util::Error;
 using nexio::util::Expected;
+using nexio::util::make_error_code;
 using nexio::util::UniqueFd;
 using namespace std::chrono_literals;
 
@@ -81,10 +90,11 @@ struct Listener {
 
     std::stop_source done{std::nostopstate};
 
-    void start(Task<Expected<>> listener) {
+    void launch(auto &server) {
         done = std::stop_source{};
         auto &loop = Loop::current();
-        require(nexio::async::spawn(std::move(listener), done.get_token()));
+        require(nexio::async::spawn(server.server_loop(fd.get()),
+                                    done.get_token()));
         require(loop.run_once());
     }
 
@@ -135,37 +145,93 @@ struct TestServer : Server {
     }
 };
 
-void test_configuration() {
+Task<Expected<>> check_serve_errors() {
     TestServer server;
-    check(!server.start(), "started without listen");
-    const auto invalid_loop =
-        server.listen(0).loop(0).listen("bad", 80).start();
-    check(!invalid_loop &&
-              invalid_loop.error() == nexio::util::make_error_code(
-                                          nexio::util::Error::InvalidOperation),
-          "invalid address overwrote an earlier configuration error");
+    auto result = co_await server.serve();
+    check(!result && result.error() == make_error_code(Error::InvalidOperation),
+          "serve accepted missing listen address");
+
     TestServer invalid;
-    const auto invalid_ip = invalid.listen("127.0.0.256", 80).listen(0).start();
+    const auto invalid_ip =
+        co_await invalid.listen("127.0.0.256", 80).listen(0).serve();
     check(!invalid_ip &&
-              invalid_ip.error() == nexio::util::make_error_code(
-                                        nexio::util::Error::InvalidAddress),
-          "invalid address did not reach start");
+              invalid_ip.error() == make_error_code(Error::InvalidAddress),
+          "invalid address did not reach serve");
+
     Listener occupied;
-    TestServer conflict;
     const auto addr = require(Socket::get_socket_name(occupied.fd.get()));
-    auto result = conflict.listen(addr).loop(2).start();
+    result = co_await server.listen(addr).serve();
     check(!result && result.error() == std::errc::address_in_use,
-          "bind failure did not reach start");
+          "bind failure did not reach serve");
+    co_return {};
+}
+
+struct ComposedServer : Server {
+    std::atomic<int> listener{-1};
+    bool cancelled = false;
+
+    Task<Expected<>> server_loop(int fd) {
+        listener.store(fd, std::memory_order_release);
+        return Server::server_loop(fd);
+    }
+
+    Task<Expected<>> handle_client(Stream &stream) {
+        co_awaits stream.write("x");
+        auto result = co_await stream.read();
+        cancelled =
+            !result && result.error() == make_error_code(Error::Cancelled);
+        co_return {};
+    }
+
+    Task<Expected<>> exchange(UniqueFd &client) {
+        int fd;
+        while ((fd = listener.load(std::memory_order_acquire)) < 0) {
+            co_awaits nexio::async::sleep_for(1ms);
+        }
+        auto duplicate = co_await serve();
+        check(!duplicate &&
+                  duplicate.error() == make_error_code(Error::AlreadyStarted),
+              "concurrent serve was not rejected");
+        client = connect_to(fd);
+        char byte{};
+        auto n = co_awaits nexio::async::read(client.get(), &byte, 1);
+        check(n == 1 && byte == 'x', "serve did not dispatch the client");
+        co_return {};
+    }
+};
+
+Task<Expected<>> run_composed(ComposedServer &server, UniqueFd &client) {
+    auto listener = server.serve();
+    check(server.listener == -1, "serve was not lazy");
+    auto winner = co_awaits nexio::async::when_any(std::move(listener),
+                                                   server.exchange(client));
+    check(winner.index() == 1, "listener exited before client");
+    co_return {};
+}
+
+void test_serve() {
+    auto &runtime = Runtime::instance();
+    for (auto workers : {1, 4}) {
+        // 连接任务借用 server，等 Runtime 排空后再检查取消结果。
+        ComposedServer server;
+        server.listen(0).set_max_num_connections(1);
+        UniqueFd client;
+        require(runtime.run(run_composed(server, client), workers));
+        check(server.cancelled,
+              "connection did not inherit listener cancellation");
+        char byte{};
+        check(receive(client.get(), byte) == 0,
+              "client connection remained open");
+    }
 }
 
 void test_loop_failure() {
     TestServer server;
     fail_epoll = true;
-    auto result = server.loop(3).listen(0).start();
+    auto result = Runtime::instance().run(server.listen(0).serve(), 3);
     check(!result &&
-              result.error() == nexio::util::make_error_code(
-                                    nexio::util::Error::ResourceExhausted),
-          "worker epoll failure did not reach start");
+              result.error() == make_error_code(Error::ResourceExhausted),
+          "worker epoll failure did not reach Runtime::run");
 }
 
 Task<> mark_started(bool &started) {
@@ -190,8 +256,7 @@ void test_prepare_retry() {
 }
 
 Task<> check_reentry(Loop &loop) {
-    const auto error =
-        nexio::util::make_error_code(nexio::util::Error::InvalidOperation);
+    const auto error = make_error_code(Error::InvalidOperation);
     const auto once = loop.run_once();
     const auto run = loop.run();
     const auto idle = loop.run_until_idle();
@@ -213,10 +278,8 @@ void test_busy_loop() {
     bool started = false;
     require(nexio::async::spawn(mark_started(started)));
     TestServer server;
-    auto result = server.listen(0).start();
-    check(!result &&
-              result.error() == nexio::util::make_error_code(
-                                    nexio::util::Error::InvalidOperation),
+    auto result = Runtime::instance().run(server.listen(0).serve());
+    check(!result && result.error() == make_error_code(Error::InvalidOperation),
           "server took over a loop with pending tasks");
     check(!started, "server ran an unrelated task");
     require(loop.run_until_idle());
@@ -254,11 +317,12 @@ void test_server_poll_failure() {
             // Fail again during cleanup while the entry is still pending.
             repeat_poll_failure = true;
             polls_before_failure = round;
-            auto result = server.listen(0).loop(count).start();
+            auto result =
+                Runtime::instance().run(server.listen(0).serve(), count);
             repeat_poll_failure = false;
             polls_before_failure = -1;
             check(!result && result.error() == std::errc::io_error,
-                  "Server::start lost the poll error");
+                  "Runtime::run lost the server poll error");
             check(loop.empty() && !loop.is_running(),
                   "server left a live listener");
             require(loop.run_until_idle());
@@ -274,8 +338,7 @@ void test_wait_id_exhaustion() {
           "last wait ID was not usable");
     auto result = nexio::async::detail::allocate_wait_id(next);
     check(!result &&
-              result.error() == nexio::util::make_error_code(
-                                    nexio::util::Error::ResourceExhausted) &&
+              result.error() == make_error_code(Error::ResourceExhausted) &&
               next == WaitId::null,
           "wait ID exhaustion was not reported");
 }
@@ -343,14 +406,7 @@ struct MultiServer : Server {
                 ++replies;
             }
         }
-        co_return Expected<>{};
-    }
-
-    Task<Expected<>> listen_and_exchange(int fd) {
-        auto result = co_await nexio::async::when_any(
-            this->Server::server_loop(fd), exchange(fd));
-        check(require(result).index() == 1, "accept exited before client");
-        co_return Expected<>{};
+        co_return {};
     }
 
     Task<Expected<>> server_loop(int fd) {
@@ -361,6 +417,13 @@ struct MultiServer : Server {
               "expected one bound listener");
         return listen_and_exchange(fd);
     }
+
+    Task<Expected<>> listen_and_exchange(int fd) {
+        auto winner = co_awaits nexio::async::when_any(Server::server_loop(fd),
+                                                       exchange(fd));
+        check(winner.index() == 1, "accept exited before client");
+        co_return {};
+    }
 };
 
 void test_multi_loop() {
@@ -369,7 +432,8 @@ void test_multi_loop() {
         MultiServer server(count);
         PollTrace trace;
         poll_trace = &trace;
-        auto result = server.listen("127.0.0.1", 0).loop(count).start();
+        auto result = Runtime::instance().run(
+            server.listen("127.0.0.1", 0).serve(), count);
         poll_trace = nullptr;
         require(result);
         check(trace.count() == count && server.listeners == 1,
@@ -387,7 +451,7 @@ void test_accept_drain() {
     int accepted = 0;
     server.on_accept([&](int, const Address &) { ++accepted; });
     auto &loop = Loop::current();
-    listener.start(server.server_loop(listener.fd.get()));
+    listener.launch(server);
     std::vector<UniqueFd> clients;
     for (int i = 0; i < 70; ++i) {
         clients.push_back(connect_to(listener.fd.get()));
@@ -412,7 +476,7 @@ void test_cancel_during_accept() {
         ++accepted;
         listener.done.request_stop();
     });
-    listener.start(server.server_loop(listener.fd.get()));
+    listener.launch(server);
     auto first = connect_to(listener.fd.get());
     auto second = connect_to(listener.fd.get());
     listener.wait_for_pending(2);
@@ -433,7 +497,7 @@ void test_slots() {
         }
     });
     auto &loop = Loop::current();
-    listener.start(server.server_loop(listener.fd.get()));
+    listener.launch(server);
     auto failed_callback = connect_to(listener.fd.get());
     auto failed_handler = connect_to(listener.fd.get());
     auto rejected = connect_to(listener.fd.get());
@@ -451,7 +515,7 @@ void test_slots() {
     }
 
     auto next = connect_to(listener.fd.get());
-    listener.start(server.server_loop(listener.fd.get()));
+    listener.launch(server);
     require(loop.run_once());
     listener.stop();
     check(server.handled == 2 && receive(next.get(), byte) == 1 && byte == 'x',
@@ -463,7 +527,7 @@ void test_emfile() {
     TestServer server;
     auto &loop = Loop::current();
     const auto before = fd_count();
-    listener.start(server.server_loop(listener.fd.get()));
+    listener.launch(server);
     check(fd_count() == before + 2, "listener did not reserve two fds");
     auto dropped = connect_to(listener.fd.get());
     auto next = connect_to(listener.fd.get());
@@ -485,7 +549,7 @@ void test_dup_failure() {
     TestServer server;
     server.set_max_num_connections(1);
     auto &loop = Loop::current();
-    listener.start(server.server_loop(listener.fd.get()));
+    listener.launch(server);
     auto dropped = connect_to(listener.fd.get());
     auto next = connect_to(listener.fd.get());
 
@@ -562,7 +626,9 @@ int main() {
         const char *name;
         void (*run)();
     } cases[]{
-        {"configuration and bind errors", test_configuration},
+        {"configuration and bind errors",
+         [] { require(Runtime::instance().run(check_serve_errors())); }},
+        {"composable serve and connection cleanup", test_serve},
         {"partial loop startup failure", test_loop_failure},
         {"loop initialization retry", test_prepare_retry},
         {"reject nested loop execution", test_loop_reentry},

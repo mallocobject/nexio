@@ -15,8 +15,8 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace nexio::http {
 class Server : public net::Server {
@@ -25,23 +25,16 @@ class Server : public net::Server {
   public:
     static Server &server() {
         static Server http_server{};
-
         return http_server;
     }
 
-    // 同方法、同路径的路由可覆盖。注册失败由 start() 返回。
-    template <typename Handler>
-        requires std::is_invocable_r_v<async::Task<util::Expected<Response>>,
-                                       Handler,
-                                       const Request &>
+    // 同方法、同路径的路由可覆盖。注册失败由 serve() 返回。
+    template <detail::RouteHandler Handler>
     Server &get(std::string_view pattern, Handler &&handler) {
         return add_route("GET", pattern, std::forward<Handler>(handler));
     }
 
-    template <typename Handler>
-        requires std::is_invocable_r_v<async::Task<util::Expected<Response>>,
-                                       Handler,
-                                       const Request &>
+    template <detail::RouteHandler Handler>
     Server &post(std::string_view pattern, Handler &&handler) {
         return add_route("POST", pattern, std::forward<Handler>(handler));
     }
@@ -63,89 +56,64 @@ class Server : public net::Server {
         return *this;
     }
 
+    static std::string error_response(int status) {
+        return Response{}
+            .with_status(status)
+            .keep_alive(false)
+            .to_formatted_string();
+    }
+
     async::Task<util::Expected<>> handle_client(net::Stream &stream) {
         detail::Parser parser;
-
         while (true) {
-            bool idle_timeout = false;
-            util::Expected<size_t> read_exp;
-
+            std::size_t received;
             if (has_timeout()) {
-                auto raced = co_await async::when_any(
+                auto result = co_awaits async::when_any(
                     stream.read(), async::sleep_for(timeout_));
-                if (!raced) {
-                    co_return util::Unexpected{raced.error()};
+                if (result.index() == 1) {
+                    if (auto sent = co_await stream.write(error_response(408));
+                        !sent) {
+                        util::LOG_ERROR("write error fd={}: {}",
+                                        stream.write_fd.get(),
+                                        sent.error().message());
+                    }
+                    co_return {};
                 }
-                if (raced->index() == 1) {
-                    idle_timeout = true;
-                } else {
-                    read_exp = std::move(std::get<0>(*raced));
-                }
+                received = std::get<0>(result);
             } else {
-                read_exp = co_await stream.read();
+                received = co_awaits stream.read();
             }
-
-            if (idle_timeout) {
-                if (auto exp =
-                        co_await stream.write(Response{}
-                                                  .with_status(408)
-                                                  .keep_alive(false)
-                                                  .to_formatted_string());
-                    !exp) {
-                    util::LOG_ERROR("write error fd={}: {}",
-                                    stream.write_fd.get(),
-                                    exp.error().message());
-                }
-                co_return {};
-            }
-            if (!read_exp) {
-                co_return util::Unexpected{read_exp.error()};
-            }
-
-            if (*read_exp == 0) {
+            if (received == 0) {
                 co_return {};
             }
 
             while (stream.read_buf.readable_bytes() > 0) {
                 if (!parser.parse(stream.read_buf)) {
-                    co_await stream.write(Response{}
-                                              .with_status(400)
-                                              .keep_alive(false)
-                                              .to_formatted_string());
+                    co_await stream.write(error_response(400));
+                    co_return {};
+                }
+                if (!parser.completed()) {
+                    break;
+                }
+
+                auto &req = parser.req;
+                auto response = co_await router_.dispatch(req);
+                if (!response) {
+                    const auto &ec = response.error();
+                    util::LOG_ERROR("{}, {}", ec.value(), ec.message());
+                    co_await stream.write(error_response(500));
                     co_return {};
                 }
 
-                if (parser.completed()) {
-                    auto &req = parser.req;
-                    auto res_exp = co_await router_.dispatch(req);
-
-                    if (!res_exp) {
-                        const std::error_code &ec = res_exp.error();
-                        util::LOG_ERROR("{}, {}", ec.value(), ec.message());
-                        co_await stream.write(Response{}
-                                                  .with_status(500)
-                                                  .keep_alive(false)
-                                                  .to_formatted_string());
-                        co_return {};
-                    }
-
-                    Response res = std::move(*res_exp);
-
-                    res.keep_alive(req.keep_alive);
-
-                    const bool keep_alive =
-                        co_awaits detail::Sender::send(stream, res);
-
-                    if (!req.keep_alive || !keep_alive) {
-                        co_return {};
-                    }
-
-                    parser.clear();
+                response->keep_alive(req.keep_alive);
+                const bool keep_alive =
+                    co_awaits detail::Sender::send(stream, *response);
+                if (!req.keep_alive || !keep_alive) {
+                    co_return {};
                 }
+                parser.clear();
             }
         }
-
-        co_return {};
     }
 
     detail::Router router_;

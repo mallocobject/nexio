@@ -1,7 +1,6 @@
 #pragma once
 
 #include "nexio/async/io.hpp"
-#include "nexio/async/runtime.hpp"
 #include "nexio/async/sleep.hpp"
 #include "nexio/async/task.hpp"
 #include "nexio/net/stream.hpp"
@@ -11,11 +10,13 @@
 #include "nexio/util/logger.hpp"
 #include "nexio/util/noncopyable.hpp"
 #include "nexio/util/unique_fd.hpp"
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <experimental/scope>
 #include <fcntl.h>
 #include <functional>
 #include <limits>
@@ -31,8 +32,8 @@ class Server : util::noncopyable {
   public:
     static constexpr std::chrono::hours NO_TIMEOUT{24 * 365};
 
-    static constexpr size_t UNLIMITED_CONNECTIONS =
-        std::numeric_limits<size_t>::max();
+    static constexpr std::size_t UNLIMITED_CONNECTIONS =
+        std::numeric_limits<std::size_t>::max();
 
     virtual ~Server() = default;
 
@@ -48,8 +49,8 @@ class Server : util::noncopyable {
     auto &set_max_num_connections(this auto &self, int n) {
         if (!self.sticky_error_ && n >= 0) {
             if (n > std::counting_semaphore<>::max()) {
-                self.sticky_error_ =
-                    util::make_error_code(util::Error::InvalidOperation);
+                self.record_config_error(
+                    util::make_error_code(util::Error::InvalidOperation));
             } else {
                 self.slots_.emplace(n);
             }
@@ -57,7 +58,7 @@ class Server : util::noncopyable {
         return self;
     }
 
-    // 在 start 中创建监听 socket。
+    // 仅记录地址，启动监听时再创建 socket。
     auto &listen(this auto &self, const tcp::Address &local) {
         if (!self.sticky_error_) {
             self.local_addr_ = local;
@@ -71,7 +72,7 @@ class Server : util::noncopyable {
         }
         auto address = tcp::Address::parse(ip, port);
         if (!address) {
-            self.sticky_error_ = address.error();
+            self.record_config_error(address.error());
             return self;
         }
         return self.listen(*address);
@@ -91,39 +92,32 @@ class Server : util::noncopyable {
         return self;
     }
 
-    auto &loop(this auto &self, size_t loop_count = 1) {
-        if (self.sticky_error_) {
-            return self;
+    // 连接任务借用 Server，调用方应让它存活到 Runtime::run 返回。
+    async::Task<util::Expected<>> serve(this auto &self) {
+        if (self.running_.test_and_set(std::memory_order_acquire)) {
+            co_return util::Unexpected{
+                util::make_error_code(util::Error::AlreadyStarted)};
         }
-        if (async::Runtime::valid_worker_count(loop_count)) {
-            self.loop_count_ = loop_count;
-        } else {
-            self.record_config_error(
-                util::make_error_code(util::Error::InvalidOperation));
-        }
-        return self;
-    }
+        std::experimental::scope_exit reset{
+            [&self] { self.running_.clear(std::memory_order_release); }};
 
-    // 阻塞运行，调用线程的 Loop 必须空闲。
-    util::Expected<> start(this auto &self) try {
         if (self.sticky_error_) {
-            return util::Unexpected{self.sticky_error_};
+            co_return util::Unexpected{self.sticky_error_};
         }
         if (!self.local_addr_) {
-            return util::Unexpected{
+            co_return util::Unexpected{
                 util::make_error_code(util::Error::InvalidOperation)};
         }
 
-        auto listener = self.make_listener();
-        if (!listener) {
-            return util::Unexpected{listener.error()};
+        util::UniqueFd listener{co_await tcp::Socket::socket()};
+        co_await tcp::Socket::set_reuse_addr(listener);
+        co_await tcp::Socket::bind(listener, *self.local_addr_);
+        if (self.local_addr_->port() == 0) {
+            self.local_addr_ = co_await tcp::Socket::get_socket_name(listener);
         }
-
+        co_await tcp::Socket::listen(listener);
         std::signal(SIGPIPE, SIG_IGN);
-        return async::Runtime::instance().run(self.server_loop(listener->get()),
-                                              self.loop_count_);
-    } catch (const std::system_error &e) {
-        return util::Unexpected{e.code()};
+        co_return co_await self.server_loop(listener.get());
     }
 
   protected:
@@ -133,7 +127,7 @@ class Server : util::noncopyable {
         return static_cast<bool>(sticky_error_);
     }
 
-    // 派生类的配置错误也由 start() 统一返回，保留首个错误。
+    // 派生类的配置错误也由 serve() 统一返回，保留首个错误。
     void record_config_error(std::error_code error) noexcept {
         if (!sticky_error_) {
             sticky_error_ = error;
@@ -144,8 +138,7 @@ class Server : util::noncopyable {
         return timeout_ < NO_TIMEOUT;
     }
 
-    template <typename Self>
-    async::Task<util::Expected<>> server_loop(this Self &self, int listen_fd) {
+    async::Task<util::Expected<>> server_loop(this auto &self, int listen_fd) {
         if (self.local_addr_) {
             util::LOG_INFO("Nexio-Server listening on {}",
                            self.local_addr_->to_formatted_string());
@@ -255,33 +248,7 @@ class Server : util::noncopyable {
         Stream stream;
     };
 
-    util::Expected<util::UniqueFd> make_listener() {
-        auto socket = tcp::Socket::socket();
-        if (!socket) {
-            return util::Unexpected{socket.error()};
-        }
-        util::UniqueFd fd{*socket};
-        if (auto r = tcp::Socket::set_reuse_addr(fd); !r) {
-            return util::Unexpected{r.error()};
-        }
-        if (auto r = tcp::Socket::bind(fd, *local_addr_); !r) {
-            return util::Unexpected{r.error()};
-        }
-        if (local_addr_->port() == 0) {
-            auto bound = tcp::Socket::get_socket_name(fd);
-            if (!bound) {
-                return util::Unexpected{bound.error()};
-            }
-            local_addr_ = *bound;
-        }
-        if (auto r = tcp::Socket::listen(fd); !r) {
-            return util::Unexpected{r.error()};
-        }
-        return fd;
-    }
-
-    template <typename Self>
-    util::Expected<> dispatch_client(this Self &self,
+    util::Expected<> dispatch_client(this auto &self,
                                      util::UniqueFd read_fd,
                                      const tcp::Address &peer,
                                      std::stop_token token) {
@@ -311,11 +278,11 @@ class Server : util::noncopyable {
             std::move(token));
     }
 
-    template <typename Self>
-    async::Task<void> serve_client(this Self &self, Connection connection) {
+    async::Task<void> serve_client(this auto &self, Connection connection) {
         try {
             if (auto result = co_await self.handle_client(connection.stream);
-                !result) {
+                !result && result.error() !=
+                               util::make_error_code(util::Error::Cancelled)) {
                 util::LOG_WARN("Client error: {}", result.error().message());
             }
         } catch (const std::exception &e) {
@@ -325,8 +292,8 @@ class Server : util::noncopyable {
         }
     }
 
+    std::atomic_flag running_{};
     std::optional<tcp::Address> local_addr_;
-    size_t loop_count_{1};
     std::error_code sticky_error_;
     std::optional<std::counting_semaphore<>> slots_;
     std::function<void(int, const tcp::Address &)> on_accept_;

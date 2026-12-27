@@ -94,7 +94,7 @@ for mode in keep-alive close; do
 done
 ```
 
-如需接近历史对比的配置，在 `test/main.cpp` 中将 `.loop(4)` 改为 `.loop(8)`，将 `hello` 的内容类型改为 `text/html; charset=utf-8`，重新编译并运行 `main_test`。根据机器拓扑用 `taskset -c` 为服务端和客户端选择不重叠的物理核，压测端采用以下参数。
+如需接近历史对比的配置，在 `test/main.cpp` 中将 `run(gateway_main(), 4)` 改为 `run(gateway_main(), 8)`，将 `hello` 的内容类型改为 `text/html; charset=utf-8`，重新编译并运行 `main_test`。根据机器拓扑用 `taskset -c` 为服务端和客户端选择不重叠的物理核，压测端采用以下参数。
 
 ```bash
 for mode in keep-alive close; do

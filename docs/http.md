@@ -9,6 +9,7 @@
 在仓库根目录将下面的程序保存为 `http.cpp`。程序监听 `127.0.0.1:8082`，与 [README 的 SSE 示例](../test/main.cpp) 使用不同端口。
 
 ```cpp
+#include <nexio/async/runtime.hpp>
 #include <nexio/http/server.hpp>
 #include <format>
 #include <iostream>
@@ -36,14 +37,17 @@ Reply readme(const http::Request &) {
     co_return http::Response{}.with_file("README.md");
 }
 
+async::Task<util::Expected<>> gateway_main() {
+    auto &server = http::Server::server();
+    server.get("/users/:id", user)
+        .post("/echo", echo)
+        .get("/readme", readme)
+        .listen(8082);
+    co_return co_await server.serve();
+}
+
 int main() {
-    auto result = http::Server::server()
-                      .get("/users/:id", user)
-                      .post("/echo", echo)
-                      .get("/readme", readme)
-                      .listen(8082)
-                      .loop(4)
-                      .start();
+    auto result = async::Runtime::instance().run(gateway_main(), 4);
     if (!result) {
         std::cerr << result.error().message() << '\n';
         return 1;
@@ -89,14 +93,13 @@ curl -fsS http://127.0.0.1:8082/readme | cmp - README.md
 
 ### `Server`
 
-`http::Server` 通过 `http::Server::server()` 获取进程级单例（不可默认构造、不可拷贝、不可移动），支持链式配置并在 `start()` 时阻塞运行 `async::Runtime`：
+`http::Server` 通过 `http::Server::server()` 获取进程级单例（不可默认构造、不可拷贝、不可移动）。将 [`server.serve()`](./net.md#在已有运行时中启动服务) 直接交给 `Runtime::run`，或在入口协程中等待它。工作线程数由 `Runtime::run` 的第二个参数指定，默认为 1。
 
 - **路由注册**：当前仅提供 `get(pattern, handler)` 与 `post(pattern, handler)`。
   - `handler` 签名为 `async::Task<util::Expected<http::Response>>(const http::Request &)`。
-  - 同方法、同路径重复注册允许覆盖；非法路由、参数名冲突或空 `handler` 会记录到 `sticky_error_`（仅保留首个错误，后续链式调用自动跳过）并由 `start()` 统一返回 `Error::InvalidRoute`。
+  - 同方法、同路径重复注册允许覆盖；非法路由、参数名冲突或空 `handler` 会记录到 `sticky_error_`（仅保留首个错误，后续链式调用自动跳过）并由 `serve()` 返回 `Error::InvalidRoute`。
 - **网络与运行配置**（继承自 `net::Server`）：
-  - `listen(port)` / `listen(ip, port)` / `listen(tcp::Address)`：配置监听地址（**`listen(port)` 默认绑定回环 `127.0.0.1:port`**，跨机访问请用 `listen("0.0.0.0", port)`；地址解析失败由 `start()` 返回 `Error::InvalidAddress`）。
-  - `loop(worker_count = 1)`：配置 `Runtime` 的 Worker 线程数。
+  - `listen(port)` / `listen(ip, port)` / `listen(tcp::Address)`：配置监听地址（**`listen(port)` 默认绑定回环 `127.0.0.1:port`**，跨机访问请用 `listen("0.0.0.0", port)`；地址解析失败由 `serve()` 返回 `Error::InvalidAddress`）。
   - `timeout(duration)`：限制每次 `stream.read()` 的等待时间，包括读取部分请求后等待剩余字节的时间。超时后尝试发送 `408` 并关闭连接。该设置不限制整个上传过程、处理函数执行或响应写入的总时长。
   - `set_max_num_connections(n)` / `on_accept(cb)`：限制并发连接数与接入钩子。
 - **连接生命周期与管道化（Pipelining）**：
@@ -171,6 +174,7 @@ curl -fsS http://127.0.0.1:8082/readme | cmp - README.md
 下面的独立程序演示如何发送带名称和 ID 的事件。在仓库根目录保存为 `sse.cpp`，使用端口 `8083`。
 
 ```cpp
+#include <nexio/async/runtime.hpp>
 #include <nexio/async/sleep.hpp>
 #include <nexio/async/when_any.hpp>
 #include <nexio/http/server.hpp>
@@ -199,11 +203,9 @@ async::Task<util::Expected<http::Response>> chat(const http::Request &req) {
 }
 
 int main() {
-    auto result = http::Server::server()
-                      .post("/v1/chat", chat)
-                      .listen(8083)
-                      .loop(2)
-                      .start();
+    auto &server = http::Server::server();
+    server.post("/v1/chat", chat).listen(8083);
+    auto result = async::Runtime::instance().run(server.serve(), 2);
     return result ? 0 : 1;
 }
 ```

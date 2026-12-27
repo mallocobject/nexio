@@ -47,7 +47,7 @@
 
 - `write`、`write_many` 接受借用的视图。任务是惰性的，底层字符串和分段数组在写操作返回之前必须有效。对 `read_buf.peek_string()` 也应先完成写入，再消费或修改缓冲区。
 - `write`、`write_many`、`send_file` 和 `shutdown` 共用写方向，应串行调用。读方向可以同时有一个 `read`。
-- `net::Server::start()` 在监听成功后为整个进程忽略 `SIGPIPE`，返回时不会恢复原处理方式。独立使用 `Stream` 时，应用负责信号策略。写入已断开的连接可能触发 `SIGPIPE`，忽略该信号后仍须处理写入错误。详见 [异步 I/O](./async.md)。
+- `net::Server::serve()` 在监听成功后为整个进程忽略 `SIGPIPE`，返回时不会恢复原处理方式。独立使用 `Stream` 时，应用负责信号策略。写入已断开的连接可能触发 `SIGPIPE`，忽略该信号后仍须处理写入错误。详见 [异步 I/O](./async.md)。
 
 ### `Server`
 
@@ -57,27 +57,27 @@
 
 | 配置接口 | 说明 |
 | --- | --- |
-| `listen(port)` / `listen(ip, port)` / `listen(Address)` | 配置监听地址（仅记录配置，在 `start()` 时绑定 socket；**单参 `listen(port)` 默认绑定回环 `127.0.0.1:port`**，对外监听请传 `listen("0.0.0.0", port)`；端口传 `0` 时自动回写系统分配端口；地址非法记入 `sticky_error_`）。 |
-| `loop(loop_count = 1)` | 配置 `async::Runtime` 的 Worker 数（非法数量记入 `sticky_error_`）。 |
+| `listen(port)` / `listen(ip, port)` / `listen(Address)` | 配置监听地址（仅记录配置，启动监听时绑定 socket；**单参 `listen(port)` 默认绑定回环 `127.0.0.1:port`**，对外监听请传 `listen("0.0.0.0", port)`；端口传 `0` 时自动回写系统分配端口；地址非法记入 `sticky_error_`）。 |
 | `timeout(duration)` | 配置连接超时时间（默认 `NO_TIMEOUT`，供派生类在 `handle_client` 中按需使用 `has_timeout()` 与 `timeout_`）。 |
 | `set_max_num_connections(n)` | 启用基于 `std::counting_semaphore` 的并发连接数上限（`n < 0` 忽略，`n == 0` 拒绝全部接入，超出信号量上限记入 `sticky_error_`）；超限时静默关闭新连接。 |
 | `on_accept(cb)` | 注册接入回调 `void(int fd, const tcp::Address &peer)`（随监听协程迁移，fd 仅供借用）。 |
-| `start()` | 校验配置、创建监听 socket、忽略 `SIGPIPE` 并阻塞运行 `Runtime::instance().run(...)`。 |
+| `serve()` | 返回 `async::Task<util::Expected<>>`。任务执行时校验配置、绑定端口并开始接收连接，复用当前运行时。 |
 
-- 所有链式配置方法在遇到首个错误后将其保存在 `sticky_error_`，后续配置调用自动跳过，最终由 `start()` 统一返回该错误码；派生类可通过 `has_config_error()` 与 `record_config_error(ec)` 复用同一延迟错误机制。
+- 所有链式配置方法在遇到首个错误后将其保存在 `sticky_error_`，后续配置调用自动跳过，最终由 `serve()` 返回该错误码；派生类可通过 `has_config_error()` 与 `record_config_error(ec)` 复用同一延迟错误机制。
 
 #### 2. 接入循环、负载均衡与故障防护
 
-- **单监听排空 + 多 Worker 迁移**：`start()` 仅创建一个监听 socket 与一个监听协程 `server_loop`。每次监听 fd 可读时循环调用 `Socket::accept` 排空全连接队列，同时检查 `stop_token` 响应停机取消；每条新连接自动设置 `TCP_NODELAY` 后通过 `async::spawn` 投递，其他 Worker 可以窃取并执行连接任务。
+- **接入与分派**　每次监听 fd 可读时，`server_loop` 循环调用 `Socket::accept` 排空接入队列，并检查停止令牌。新连接设置 `TCP_NODELAY` 后通过 `async::spawn` 投递，和监听协程共享停止令牌，可由任意 Worker 执行。
 - **并发槽位与连接回收**：每个连接以 RAII 结构 `Connection{Slot, Stream}` 托管，协程退出时自动关闭 `read_fd`/`write_fd` 并归还信号量槽位。
 - **`EMFILE` 预留 fd 恢复（`AcceptReserve`）**：监听协程预留 2 个 `/dev/null` fd（匹配每连接双 fd 需求）。当 `accept` 因进程 fd 耗尽返回 `Error::ResourceExhausted` 时，临时释放预留 fd、接收并立即关闭一个排队连接（防止 `epoll` 持续触发忙等），随后重新补齐预留 fd 并退避 `100ms`。
-- **异常隔离**：`serve_client` 捕获业务协程返回的错误码与异常并记录 `WARN` 日志，单条连接的处理错误由此处处理。
+- **异常隔离**：`serve_client` 将连接处理异常和错误记录为 `WARN`。`Error::Cancelled` 属于正常取消，不记录警告。
 
 #### 3. TCP Echo 示例
 
 在仓库根目录保存为 `echo.cpp`。这个服务逐次回显读到的字节，TCP 的一次读取可能包含多个发送片段。
 
 ```cpp
+#include <nexio/async/runtime.hpp>
 #include <nexio/net/server.hpp>
 #include <nexio/net/stream.hpp>
 #include <nexio/util/logger.hpp>
@@ -103,7 +103,8 @@ class EchoServer : public net::Server {
 
 int main() {
     EchoServer server;
-    auto exp = server.listen(9000).loop(4).start();
+    server.listen(9000);
+    auto exp = async::Runtime::instance().run(server.serve(), 4);
     if (!exp) {
         util::LOG_ERROR("echo server exited: {}", exp.error().message());
         return 1;
@@ -130,13 +131,46 @@ with socket.create_connection(("127.0.0.1", 9000), timeout=3) as client:
     print("hello")
 ```
 
+### 在已有运行时中启动服务
+
+`serve()` 可以和定时器或其他长期任务一起交给 `when_any`。下面的 HTTP 服务会在 30 秒后停止。若绑定失败，错误会通过 `co_awaits` 传给 `Runtime::run`，定时器也随之取消。
+
+```cpp
+#include <nexio/async/runtime.hpp>
+#include <nexio/async/sleep.hpp>
+#include <nexio/async/when_any.hpp>
+#include <nexio/http/server.hpp>
+#include <chrono>
+
+using namespace nexio;
+using namespace std::chrono_literals;
+
+async::Task<util::Expected<http::Response>> ping(const http::Request &) {
+    co_return http::Response{}.with_status(200).with_body("pong");
+}
+
+async::Task<util::Expected<>> gateway_main() {
+    auto &server = http::Server::server().get("/ping", ping).listen(8084);
+    co_awaits async::when_any(server.serve(), async::sleep_for(30s));
+    co_return {};
+}
+
+int main() {
+    return async::Runtime::instance().run(gateway_main(), 4) ? 0 : 1;
+}
+```
+
+- `serve()` 是惰性任务，构造任务时不占用端口。线程数由外层 `Runtime::run` 设置。同一实例并发执行两次 `serve()` 时，后一次返回 `Error::AlreadyStarted`。
+- **对象生命周期**　`serve()` 退出时关闭监听 fd，不等待已派发的连接任务。连接任务仍会访问 Server 和路由。自定义 TCP 服务应在 `Runtime::run` 外创建 Server，保持对象和回调引用的数据有效，直到 `run` 返回。HTTP 单例已满足这一对象寿命要求。运行期间不要修改配置或路由。
+- `when_any` 只要有一个分支完成就会取消其余分支。若只需运行服务，可以直接 `co_return co_await server.serve();`。
+
 ---
 
 ## 使用原则速查
 
 1. **同一方向不要并发调用两次异步操作**：虽然 `Stream` 支持 `read()` 与 `write()` 并发（独立 fd），但仍不可同时对同一 `Stream` 挂起两个 `read()` 或两个 `write()`。
 2. **注意双 fd 对进程 `ulimit -n` 的影响**：每条连接消耗 2 个 fd，规划高并发连接上限时进程 fd 限额需至少为 `2 × 最大连接数 + 余量`。
-3. **`start()` 要求调用线程 `Loop` 空闲**：同一进程内 `Runtime` 为单例，不应并发或嵌套调用多个 `Server::start()`。
+3. **统一运行入口**　`Runtime::run` 负责设置工作线程数并驱动入口任务。同一进程中不能并发或嵌套调用 `run`。
 4. **`on_accept` 回调勿依赖固定线程**：监听协程可在多 Worker 间迁移，`on_accept` 需保持线程安全且不要接管或关闭传入的 fd。
 
 ## 相关文档

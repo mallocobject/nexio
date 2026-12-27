@@ -92,6 +92,12 @@ inline void normalize_url_path(std::string &path) {
     }
 }
 
+template <typename Handler>
+concept RouteHandler =
+    std::is_invocable_r_v<async::Task<util::Expected<Response>>,
+                          Handler,
+                          const Request &>;
+
 class Router {
     using HttpHandler =
         std::function<async::Task<util::Expected<Response>>(const Request &)>;
@@ -102,10 +108,7 @@ class Router {
     Router(Router &&) noexcept = default;
     Router &operator=(Router &&) noexcept = default;
 
-    template <typename Handler>
-        requires std::is_invocable_r_v<async::Task<util::Expected<Response>>,
-                                       Handler,
-                                       const Request &>
+    template <RouteHandler Handler>
     [[nodiscard]] bool add(const std::string &method,
                            std::string_view pattern,
                            Handler &&handler) {
