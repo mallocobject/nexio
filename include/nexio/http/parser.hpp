@@ -35,7 +35,6 @@ class Parser {
         QueryValue,
         Fragment,
         Version,
-        ExpectLfAfterStatusLine,
         HeaderKey,
         HeaderValue,
         ExpectLfAfterHeader,
@@ -75,17 +74,18 @@ class Parser {
         const size_t n = chunk.size();
         size_t i = 0;
 
-        static auto append_capped =
-            [](std::string &dst, std::string_view sv, size_t cap) {
-                if (dst.size() + sv.size() > cap) {
-                    return false;
-                }
-                dst.append(sv);
-                return true;
-            };
+        // 追加到分隔符之前。若本段没有分隔符，消费整段并保留解析状态。
+        auto append_until = [&](std::string &dst, size_t end, size_t cap) {
+            const size_t stop = std::min(end, n);
+            if (dst.size() + (stop - i) > cap) {
+                return false;
+            }
+            dst.append(chunk.substr(i, stop - i));
+            i = stop;
+            return true;
+        };
 
         while (i < n) {
-
             switch (state) {
                 using enum State;
             case Start:
@@ -102,12 +102,9 @@ class Parser {
                 break;
             case Method: {
                 const size_t end = chunk.find_first_of(" \r\n", i);
-                const size_t stop = (end == npos) ? n : end;
-                if (!append_capped(
-                        req.method, chunk.substr(i, stop - i), kMaxMethodLen)) {
+                if (!append_until(req.method, end, kMaxMethodLen)) {
                     return std::nullopt;
                 }
-                i = stop;
                 if (i == n) {
                     return i;
                 }
@@ -120,13 +117,9 @@ class Parser {
             }
             case Path: {
                 const size_t end = chunk.find_first_of("?# ", i);
-                const size_t stop = (end == npos) ? n : end;
-                if (!append_capped(req.url_path,
-                                   chunk.substr(i, stop - i),
-                                   kMaxUrlPathLen)) {
+                if (!append_until(req.url_path, end, kMaxUrlPathLen)) {
                     return std::nullopt;
                 }
-                i = stop;
                 if (i == n) {
                     return i;
                 }
@@ -142,12 +135,9 @@ class Parser {
             }
             case QueryKey: {
                 const size_t end = chunk.find_first_of("=&# ", i);
-                const size_t stop = (end == npos) ? n : end;
-                if (!append_capped(
-                        tmp_key_, chunk.substr(i, stop - i), kMaxQueryKeyLen)) {
+                if (!append_until(tmp_key_, end, kMaxQueryKeyLen)) {
                     return std::nullopt;
                 }
-                i = stop;
                 if (i == n) {
                     return i;
                 }
@@ -166,13 +156,9 @@ class Parser {
             }
             case QueryValue: {
                 const size_t end = chunk.find_first_of("&# ", i);
-                const size_t stop = (end == npos) ? n : end;
-                if (!append_capped(tmp_value_,
-                                   chunk.substr(i, stop - i),
-                                   kMaxQueryValueLen)) {
+                if (!append_until(tmp_value_, end, kMaxQueryValueLen)) {
                     return std::nullopt;
                 }
-                i = stop;
                 if (i == n) {
                     return i;
                 }
@@ -180,13 +166,7 @@ class Parser {
                 tmp_key_.clear();
                 tmp_value_.clear();
                 const char c = chunk[i++];
-                if (c == '&') {
-                    state = QueryKey;
-                } else if (c == '#') {
-                    state = Fragment;
-                } else {
-                    state = Version;
-                }
+                state = c == '&' ? QueryKey : (c == '#' ? Fragment : Version);
                 break;
             }
             case Fragment: {
@@ -200,34 +180,20 @@ class Parser {
             }
             case Version: {
                 const size_t cr = chunk.find('\r', i);
-                const size_t stop = (cr == npos) ? n : cr;
-                if (!append_capped(req.version,
-                                   chunk.substr(i, stop - i),
-                                   kMaxVersionLen)) {
+                if (!append_until(req.version, cr, kMaxVersionLen)) {
                     return std::nullopt;
                 }
-                i = stop;
                 if (i == n) {
                     return i;
                 }
                 ++i;
-                state = ExpectLfAfterStatusLine;
+                state = ExpectLfAfterHeader;
                 break;
             }
-            case ExpectLfAfterStatusLine:
-                if (chunk[i] != '\n') {
-                    return std::nullopt;
-                }
-                ++i;
-                state = HeaderKey;
-                break;
             case HeaderKey: {
                 const size_t end = chunk.find_first_of(":\r", i);
-                const size_t stop = (end == npos) ? n : end;
                 const size_t before = tmp_key_.size();
-                if (!append_capped(tmp_key_,
-                                   chunk.substr(i, stop - i),
-                                   kMaxHeaderKeyLen)) {
+                if (!append_until(tmp_key_, end, kMaxHeaderKeyLen)) {
                     return std::nullopt;
                 }
                 for (size_t k = before; k < tmp_key_.size(); ++k) {
@@ -236,7 +202,6 @@ class Parser {
                     }
                     tmp_key_[k] = ascii_lower(tmp_key_[k]);
                 }
-                i = stop;
                 if (i == n) {
                     return i;
                 }
@@ -257,34 +222,14 @@ class Parser {
                     i = j;
                 }
                 const size_t cr = chunk.find('\r', i);
-                const size_t stop = (cr == npos) ? n : cr;
-                if (!append_capped(tmp_value_,
-                                   chunk.substr(i, stop - i),
-                                   kMaxHeaderValueLen)) {
+                if (!append_until(tmp_value_, cr, kMaxHeaderValueLen)) {
                     return std::nullopt;
                 }
-                i = stop;
                 if (i == n) {
                     return i;
                 }
-                if (req.header_params.size() >= kMaxHeaderCount ||
-                    !valid_field_value(tmp_value_)) {
+                if (!store_header()) {
                     return std::nullopt;
-                }
-                if ((tmp_key_ == "transfer-encoding" ||
-                     tmp_key_ == "content-length") &&
-                    req.header_params.contains(tmp_key_)) {
-                    return std::nullopt;
-                }
-                auto &value = req.header_params[tmp_key_];
-                if (tmp_key_ == "connection" && !value.empty()) {
-                    // 多行 Connection 属于同一个选项列表，保留各项原始大小写。
-                    if (!append_capped(value, ", ", kMaxHeaderValueLen) ||
-                        !append_capped(value, tmp_value_, kMaxHeaderValueLen)) {
-                        return std::nullopt;
-                    }
-                } else {
-                    value = tmp_value_;
                 }
                 tmp_key_.clear();
                 tmp_value_.clear();
@@ -293,68 +238,27 @@ class Parser {
                 break;
             }
             case ExpectLfAfterHeader:
-                if (chunk[i] != '\n') {
+                if (chunk[i++] != '\n') {
                     return std::nullopt;
                 }
-                ++i;
                 state = HeaderKey;
                 break;
-
-            case ExpectDoubleLf: {
-                if (chunk[i] != '\n') {
+            case ExpectDoubleLf:
+                if (chunk[i++] != '\n' || !finish_headers()) {
                     return std::nullopt;
                 }
-                ++i;
-
-                req.keep_alive =
-                    !req.has_header_token("connection", "close") &&
-                    (req.version == "HTTP/1.1" ||
-                     (req.version == "HTTP/1.0" &&
-                      req.has_header_token("connection", "keep-alive")));
-
-                const auto length = req.header("content-length");
-                if (auto coding = req.header("transfer-encoding")) {
-                    // 只支持单一 chunked 编码，不接受有歧义的消息长度。
-                    if (length || req.version != "HTTP/1.1" ||
-                        !ascii_equal(trim_ows(*coding), "chunked")) {
-                        return std::nullopt;
-                    }
-                    state = ChunkSize;
-                    break;
-                }
-                if (!length) {
-                    state = Complete;
-                    break;
-                }
-
-                unsigned long long len = 0;
-                const auto value = trim_ows(*length);
-                const char *first = value.data();
-                const char *last = first + value.size();
-                const auto [ptr, ec] = std::from_chars(first, last, len);
-                if (ec != std::errc{} || ptr != last || len > kMaxBodyLen) {
-                    return std::nullopt;
-                }
-
-                body_remaining_ = static_cast<size_t>(len);
-                req.body.reserve(body_remaining_);
-                state = (body_remaining_ > 0) ? Body : Complete;
                 break;
-            }
             case ChunkSize:
             case Trailer: {
                 // 复用请求头暂存区，仅缓存元数据行，块数据直接写入 body。
                 const size_t end = chunk.find_first_of("\r\n", i);
-                const size_t stop = end == npos ? n : end;
                 constexpr size_t max_trailer_line =
                     kMaxHeaderKeyLen + 1 + kMaxHeaderValueLen;
                 const size_t cap =
                     state == ChunkSize ? kMaxChunkLineLen : max_trailer_line;
-                if (!append_capped(
-                        tmp_value_, chunk.substr(i, stop - i), cap)) {
+                if (!append_until(tmp_value_, end, cap)) {
                     return std::nullopt;
                 }
-                i = stop;
                 if (i == n) {
                     return i;
                 }
@@ -430,6 +334,62 @@ class Parser {
     Request req;
 
   private:
+    bool store_header() {
+        auto &headers = req.header_params;
+        if (headers.size() >= kMaxHeaderCount ||
+            !valid_field_value(tmp_value_)) {
+            return false;
+        }
+        if ((tmp_key_ == "transfer-encoding" || tmp_key_ == "content-length") &&
+            headers.contains(tmp_key_)) {
+            return false;
+        }
+        auto &value = headers[tmp_key_];
+        if (tmp_key_ == "connection" && !value.empty()) {
+            // 多行 Connection 属于同一个选项列表，保留各项原始大小写。
+            if (value.size() + 2 + tmp_value_.size() > kMaxHeaderValueLen) {
+                return false;
+            }
+            value.append(", ").append(tmp_value_);
+        } else {
+            value = tmp_value_;
+        }
+        return true;
+    }
+
+    bool finish_headers() {
+        req.keep_alive = !req.has_header_token("connection", "close") &&
+                         (req.version == "HTTP/1.1" ||
+                          (req.version == "HTTP/1.0" &&
+                           req.has_header_token("connection", "keep-alive")));
+
+        const auto length = req.header("content-length");
+        if (auto coding = req.header("transfer-encoding")) {
+            // 只支持单一 chunked 编码，不接受有歧义的消息长度。
+            if (length || req.version != "HTTP/1.1" ||
+                !ascii_equal(trim_ows(*coding), "chunked")) {
+                return false;
+            }
+            state = State::ChunkSize;
+            return true;
+        }
+        if (!length) {
+            state = State::Complete;
+            return true;
+        }
+
+        const auto value = trim_ows(*length);
+        const auto *end = value.data() + value.size();
+        const auto [ptr, ec] =
+            std::from_chars(value.data(), end, body_remaining_);
+        if (ec != std::errc{} || ptr != end || body_remaining_ > kMaxBodyLen) {
+            return false;
+        }
+        req.body.reserve(body_remaining_);
+        state = body_remaining_ ? State::Body : State::Complete;
+        return true;
+    }
+
     static bool is_token_char(char c) noexcept {
         constexpr std::string_view punctuation{"!#$%&'*+-.^_`|~"};
         return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
@@ -440,24 +400,6 @@ class Parser {
         return std::ranges::all_of(value, [](unsigned char c) {
             return c == '\t' || (c >= 0x20 && c != 0x7f);
         });
-    }
-
-    static bool ascii_equal(std::string_view a, std::string_view b) noexcept {
-        return std::ranges::equal(a, b, {}, ascii_lower, ascii_lower);
-    }
-
-    static void skip_ows(std::string_view &s) noexcept {
-        while (s.starts_with(' ') || s.starts_with('\t')) {
-            s.remove_prefix(1);
-        }
-    }
-
-    static std::string_view trim_ows(std::string_view s) noexcept {
-        skip_ows(s);
-        while (s.ends_with(' ') || s.ends_with('\t')) {
-            s.remove_suffix(1);
-        }
-        return s;
     }
 
     static bool consume_token(std::string_view &s) noexcept {

@@ -1,3 +1,4 @@
+#include "check.hpp"
 #include "nexio/async/loop.hpp"
 #include "nexio/async/poller.hpp"
 #include "nexio/async/runtime.hpp"
@@ -10,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <fcntl.h>
 #include <filesystem>
 #include <iterator>
@@ -36,6 +38,8 @@ using nexio::net::Server;
 using nexio::net::Stream;
 using nexio::tcp::Address;
 using nexio::tcp::Socket;
+using nexio::test::check;
+using nexio::test::require;
 using nexio::util::Error;
 using nexio::util::Expected;
 using nexio::util::make_error_code;
@@ -48,20 +52,6 @@ std::atomic<bool> fail_epoll{false};
 thread_local int polls_before_failure = -1;
 thread_local bool repeat_poll_failure = false;
 thread_local int last_poll_timeout = 0;
-
-void check(bool condition, const char *message) {
-    if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
-
-template <typename T>
-T require(Expected<T> result) {
-    if (!result) {
-        throw std::system_error(result.error());
-    }
-    return std::move(result).value();
-}
 
 auto fd_count() {
     return std::distance(std::filesystem::directory_iterator("/proc/self/fd"),

@@ -1,3 +1,4 @@
+#include "check.hpp"
 #include "nexio/async/loop.hpp"
 #include "nexio/async/sleep.hpp"
 #include "nexio/nexio.hpp"
@@ -19,6 +20,7 @@ using namespace std::chrono_literals;
 
 namespace {
 using nexio::async::Task;
+using nexio::test::check;
 
 struct ThrowingMove {
     ThrowingMove() = default;
@@ -61,12 +63,6 @@ static_assert(std::same_as<nexio::async::Task<>::result_type, void>);
 static_assert(
     std::same_as<nexio::async::Task<nexio::util::Expected<int>>::result_type,
                  nexio::util::Expected<int>>);
-
-void check(bool condition, const char *message) {
-    if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
 
 struct FrameGuard {
     bool &destroyed;

@@ -1,20 +1,15 @@
+#include "check.hpp"
 #include "nexio/http/parser.hpp"
-#include <stdexcept>
 #include <string>
 #include <string_view>
 
 namespace {
 using nexio::http::detail::Parser;
+using nexio::test::check;
 using namespace std::string_view_literals;
 
 constexpr auto chunked_head =
     "POST /upload HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"sv;
-
-void check(bool ok, const char *message) {
-    if (!ok) {
-        throw std::runtime_error(message);
-    }
-}
 
 void test_case_preservation() {
     Parser parser;
@@ -58,6 +53,30 @@ void test_connection_options() {
     verify("GET / HTTP/1.0\r\n\r\n", false);
     verify("GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n", true);
     verify("GET / HTTP/1.0\r\nConnection: keep-alive, close\r\n\r\n", false);
+}
+
+void test_header_boundaries() {
+    Parser parser;
+    const std::string value(Parser::kMaxHeaderValueLen - 7, 'x');
+    const auto input =
+        "POST / HTTP/1.1\r\nConnection: " + value +
+        "\r\nConnection: close\r\nContent-Length: \t3 \t\r\n\r\nabc";
+    for (char c : input) {
+        check(parser.feed({&c, 1}) == 1, "fragmented header at length limit");
+    }
+    check(parser.completed() && !parser.req.keep_alive &&
+              parser.req.body == "abc",
+          "combined connection or padded content length parsed incorrectly");
+
+    parser.clear();
+    check(!parser.feed("GET / HTTP/1.1\r\nConnection: " + value +
+                       "x\r\nConnection: close\r\n\r\n"),
+          "combined connection value exceeded length limit");
+    parser.clear();
+    check(parser.feed("GET / HTTP/1.1\r\nX: ") &&
+              parser.feed(std::string(Parser::kMaxHeaderValueLen, 'a')) &&
+              !parser.feed("b"),
+          "fragmented header value exceeded length limit");
 }
 
 void test_chunked_fragments() {
@@ -205,6 +224,7 @@ void test_chunked_limits() {
 int main() {
     test_case_preservation();
     test_connection_options();
+    test_header_boundaries();
     test_chunked_fragments();
     test_chunked_pipeline();
     test_invalid_framing();

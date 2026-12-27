@@ -1,3 +1,4 @@
+#include "check.hpp"
 #include "nexio/async/io.hpp"
 #include "nexio/async/loop.hpp"
 #include "nexio/async/sleep.hpp"
@@ -5,16 +6,17 @@
 #include "nexio/net/stream.hpp"
 #include "nexio/util/expected.hpp"
 #include "nexio/util/unique_fd.hpp"
+#include "socket_pair.hpp"
 #include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <exception>
 #include <fcntl.h>
 #include <iterator>
 #include <optional>
 #include <poll.h>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/mman.h>
@@ -29,32 +31,13 @@ using nexio::async::detail::Loop;
 using nexio::net::Stream;
 using nexio::tcp::Address;
 using nexio::tcp::Socket;
+using nexio::test::check;
+using nexio::test::require;
+using nexio::test::socket_pair;
 using nexio::util::Expected;
 using nexio::util::UniqueFd;
 using namespace std::chrono_literals;
 using namespace std::string_view_literals;
-
-void check(bool condition, const char *message) {
-    if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
-
-template <typename T>
-T require(Expected<T> result, const char *operation) {
-    if (!result) {
-        throw std::system_error(result.error(), operation);
-    }
-    return std::move(result).value();
-}
-
-std::array<UniqueFd, 2> socket_pair() {
-    int fds[2];
-    check(::socketpair(
-              AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds) == 0,
-          "socketpair failed");
-    return {UniqueFd{fds[0]}, UniqueFd{fds[1]}};
-}
 
 Stream create_stream(UniqueFd &fd) {
     return require(Stream::create(std::move(fd)), "create stream");
@@ -206,6 +189,13 @@ void test_small_writes() {
     check(recv_available(sockets[1].get()) == "a\0bonetwo012345678"sv,
           "write bytes or order changed");
     check(stream.write_buf.readable_bytes() == 0, "pending output");
+
+    stream.write_buf.append("first-"sv);
+    require(run(stream.write("second")), "write after backlog");
+    stream.write_buf.append("-third-"sv);
+    require(run(stream.write_many(short_parts)), "write_many after backlog");
+    check(recv_available(sockets[1].get()) == "first-second-third-onetwo"sv,
+          "new writes overtook buffered output");
 }
 
 void shrink_send_queue(const Stream &stream) {

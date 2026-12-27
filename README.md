@@ -126,18 +126,13 @@ add_executable(app app.cpp)
 target_link_libraries(app PRIVATE nexio::nexio)
 ```
 
-当前仓库会声明测试目标 `test`，与启用了 CTest 的父项目冲突。此时可在父项目中省略 `add_subdirectory` 和上面的链接行，保留 `add_executable`，直接指定头文件路径和语言标准。
-
-```cmake
-target_include_directories(app PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/nexio/include")
-target_compile_features(app PRIVATE cxx_std_23)
-```
+只有独立构建 Nexio 时才会创建示例、基准和测试目标。作为子目录引入时，父项目可以正常启用 CTest。
 
 ## 模块文档
 
 | 我要做什么 | 入口 |
 | --- | --- |
-| 启动运行时、等待任务、处理超时与取消 | [Async](docs/async.md) · `Runtime`、`Task`、`spawn`、`when_any` |
+| 启动运行时、等待任务或通知、处理超时与取消 | [Async](docs/async.md) · `Runtime`、`Task`、`spawn`、`Notify`、`when_any` |
 | 创建 IPv4 套接字、管理读写缓冲区 | [TCP](docs/tcp.md) · `Address`、`Socket`、`Buffer` |
 | 编写 TCP Echo 服务、处理并发读写与连接上限 | [Net](docs/net.md) · `Stream`、`Server` |
 | 注册路由、接收分块请求、发送文件和 SSE | [HTTP](docs/http.md) · `Request`、`Response`、`SseWriter` |
@@ -150,17 +145,11 @@ target_compile_features(app PRIVATE cxx_std_23)
 
 ## 运行测试
 
-在 Bash 中直接运行测试程序。下面的命令会在任一程序失败时停止，`server_test` 和 `sse_test` 需要本地回环网络。
+在仓库根目录执行以下命令，构建并依次运行全部回归测试。任一测试失败时会停止，网络测试需要本机回环接口。示例服务和基准程序需单独运行。
 
 ```bash
 cmake --preset debug
-tests=(runtime_test ready_queue_test cancel_test expected_await_test
-       when_any_test server_test http_request_test http_server_test sse_test)
-cmake --build --preset debug --target "${tests[@]}" && (
-    for name in "${tests[@]}"; do
-        "./build/debug/test/$name" || exit 1
-    done
-)
+cmake --build --preset debug --target check
 ```
 
 ## 性能表现

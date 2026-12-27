@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -34,21 +35,11 @@ class FieldMap {
     }
 
     [[nodiscard]] iterator find(std::string_view key) {
-        for (auto it = items_.begin(); it != items_.end(); ++it) {
-            if (it->first == key) {
-                return it;
-            }
-        }
-        return items_.end();
+        return std::ranges::find(items_, key, &Item::first);
     }
 
     [[nodiscard]] const_iterator find(std::string_view key) const {
-        for (auto it = items_.begin(); it != items_.end(); ++it) {
-            if (it->first == key) {
-                return it;
-            }
-        }
-        return items_.end();
+        return std::ranges::find(items_, key, &Item::first);
     }
 
     [[nodiscard]] size_t size() const noexcept {

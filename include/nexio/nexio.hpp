@@ -1,6 +1,7 @@
 #pragma once
 
 #include "nexio/async/io.hpp"
+#include "nexio/async/notify.hpp"
 #include "nexio/async/runtime.hpp"
 #include "nexio/async/sleep.hpp"
 #include "nexio/async/task.hpp"

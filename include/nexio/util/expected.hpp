@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <expected>
+#include <string>
 #include <system_error>
 
 namespace nexio::util {
@@ -72,49 +73,32 @@ inline std::error_code make_error_code(Error e) {
 }
 
 inline std::error_code from_errno(int err) {
-    if (err == 0)
-        return {};
-
     switch (err) {
         using enum Error;
+    case 0:
+        return {};
     case ETIMEDOUT:
         return make_error_code(Timeout);
-
     case ECANCELED:
         return make_error_code(Cancelled);
-
     case EPIPE:
         return make_error_code(BrokenPipe);
-
     case ECONNRESET:
         return make_error_code(ConnectionReset);
-
-    case EMFILE:
-    case ENFILE:
-        return make_error_code(ResourceExhausted);
-
     case EEXIST:
         return make_error_code(AlreadyStarted);
-
     case ENOENT:
-        return make_error_code(InvalidOperation);
-
-    case ENOSPC:
-        return make_error_code(ResourceExhausted);
-
     case EBADF:
-        return make_error_code(InvalidOperation);
-
     case EPERM:
         return make_error_code(InvalidOperation);
-
+    case EMFILE:
+    case ENFILE:
+    case ENOSPC:
     case ENOBUFS:
     case ENOMEM:
         return make_error_code(ResourceExhausted);
-
     default:
-        std::error_code ec(err, std::system_category());
-        return ec;
+        return {err, std::system_category()};
     }
 }
 

@@ -1,3 +1,4 @@
+#include "check.hpp"
 #include "nexio/async/runtime.hpp"
 #include "nexio/async/sleep.hpp"
 #include "nexio/async/when_any.hpp"
@@ -6,7 +7,6 @@
 #include <cstddef>
 #include <latch>
 #include <limits>
-#include <stdexcept>
 #include <stop_token>
 #include <system_error>
 #include <thread>
@@ -15,6 +15,7 @@
 #include <utility>
 
 namespace {
+using nexio::test::check;
 namespace async = nexio::async;
 using async::Runtime;
 using async::Task;
@@ -27,12 +28,6 @@ using namespace std::chrono_literals;
 static_assert(!std::is_default_constructible_v<Runtime>);
 static_assert(!std::is_copy_constructible_v<Runtime>);
 static_assert(!std::is_move_constructible_v<Runtime>);
-
-void check(bool condition, const char *message) {
-    if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
 
 Task<> mark(bool &called) {
     called = true;

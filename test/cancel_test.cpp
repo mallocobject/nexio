@@ -1,3 +1,4 @@
+#include "check.hpp"
 #include "nexio/async/io.hpp"
 #include "nexio/async/loop.hpp"
 #include "nexio/async/scheduler.hpp"
@@ -5,6 +6,7 @@
 #include "nexio/async/task.hpp"
 #include "nexio/async/when_any.hpp"
 #include "nexio/util/expected.hpp"
+#include "socket_pair.hpp"
 #include <array>
 #include <atomic>
 #include <barrier>
@@ -12,9 +14,7 @@
 #include <chrono>
 #include <concepts>
 #include <cstddef>
-#include <stdexcept>
 #include <stop_token>
-#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -22,16 +22,11 @@
 using namespace std::chrono_literals;
 
 namespace {
+using nexio::test::check;
 namespace async = nexio::async;
 
 static_assert(std::same_as<decltype(async::spawn(async::Task<>{})),
                            nexio::util::Expected<>>);
-
-void check(bool condition, const char *message) {
-    if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
 
 template <typename T>
 void require_spawn(nexio::async::Task<T> task, std::stop_token token = {}) {
@@ -44,20 +39,6 @@ bool cancelled(const nexio::util::Expected<T> &result) {
     return !result && result.error() == nexio::util::make_error_code(
                                             nexio::util::Error::Cancelled);
 }
-
-struct SocketPair {
-    int fds[2];
-
-    SocketPair() {
-        check(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) == 0,
-              "socketpair failed");
-    }
-
-    ~SocketPair() {
-        ::close(fds[0]);
-        ::close(fds[1]);
-    }
-};
 
 nexio::async::Task<nexio::util::Expected<int>> mark_started(bool &started) {
     started = true;
@@ -108,16 +89,17 @@ nexio::async::Task<> write_branch(int fd,
 
 void test_large_first_ready_batch(async::detail::Loop &loop) {
     constexpr std::size_t count = 65;
-    std::array<SocketPair, count> sockets;
+    std::array<nexio::test::SocketPair, count> sockets;
     std::array<char, count> bytes{};
     std::array<nexio::util::Expected<size_t>, count> results;
     for (std::size_t i = 0; i < count; ++i) {
-        require_spawn(read_branch(sockets[i].fds[0], bytes[i], results[i]));
+        sockets[i] = nexio::test::socket_pair();
+        require_spawn(read_branch(sockets[i][0], bytes[i], results[i]));
     }
     check(loop.run_once() && !loop.empty(), "could not register fd waits");
 
     for (auto &pair : sockets) {
-        check(::write(pair.fds[1], "v", 1) == 1, "socket write failed");
+        check(::write(pair[1], "v", 1) == 1, "socket write failed");
     }
     check(loop.run_until_idle().has_value(), "Loop::run_until_idle failed");
     for (std::size_t i = 0; i < count; ++i) {
@@ -163,17 +145,17 @@ void test_external_stop(async::detail::Loop &loop) {
           "pre-stopped token was ignored");
 
     source = std::stop_source{};
-    SocketPair pair;
+    auto pair = nexio::test::socket_pair();
     char byte{};
     nexio::util::Expected<size_t> result;
-    require_spawn(read_branch(pair.fds[0], byte, result), source.get_token());
+    require_spawn(read_branch(pair[0], byte, result), source.get_token());
     check(loop.run_once() && !loop.empty(), "could not register child wait");
-    check(::write(pair.fds[1], "x", 1) == 1, "socket write failed");
+    check(::write(pair[1], "x", 1) == 1, "socket write failed");
     check(source.request_stop() && !source.request_stop(),
           "stop was not idempotent");
     check(loop.run_until_idle().has_value() && cancelled(result),
           "child read ignored stop");
-    require_spawn(read_branch(pair.fds[0], byte, result));
+    require_spawn(read_branch(pair[0], byte, result));
     check(loop.run_until_idle().has_value() && result && *result == 1 &&
               byte == 'x',
           "stopped read consumed data or retained its fd registration");
@@ -190,7 +172,7 @@ void test_remote_stop() {
     std::stop_source source;
     std::barrier ready{3};
     struct State {
-        SocketPair pair;
+        nexio::test::SocketPair pair = nexio::test::socket_pair();
         char byte{};
         nexio::util::Expected<size_t> result;
         bool timer = false;
@@ -201,7 +183,7 @@ void test_remote_stop() {
         auto &loop = async::detail::Loop::current();
         auto &[pair, byte, result, timer, nested] = states[index];
         auto token = source.get_token();
-        require_spawn(read_branch(pair.fds[0], byte, result), token);
+        require_spawn(read_branch(pair[0], byte, result), token);
         require_spawn(check_scope_token(token, timer), token);
         require_spawn(wait_for_scope_stop(nested), token);
         // Register the read, the timer and the inner when_any waits.
@@ -271,15 +253,14 @@ async::Task<> signal_reader(int fd, SignalState &state) {
 }
 
 async::Task<> race_read(SignalState &state) {
-    SocketPair sockets;
+    auto sockets = nexio::test::socket_pair();
     nexio::util::Expected<size_t> result;
     char byte{};
-    auto race =
-        co_await async::when_any(read_branch(sockets.fds[0], byte, result),
-                                 signal_reader(sockets.fds[1], state));
+    auto race = co_await async::when_any(read_branch(sockets[0], byte, result),
+                                         signal_reader(sockets[1], state));
     check(race && race->index() == 1 && cancelled(result),
           "reader did not observe scope cancellation");
-    auto retry = co_await async::read(sockets.fds[0], &byte, 1);
+    auto retry = co_await async::read(sockets[0], &byte, 1);
     check(retry && *retry == 1 && byte == 'v',
           "cancelled read consumed data or retained its registration");
 }
@@ -304,15 +285,15 @@ void test_read_cancellation(async::detail::Loop &loop, bool poll_before_win) {
 }
 
 async::Task<> test_write_cancellation() {
-    SocketPair sockets;
+    auto sockets = nexio::test::socket_pair();
     std::array<char, 8192> fill{};
-    while (::write(sockets.fds[0], fill.data(), fill.size()) > 0) {
+    while (::write(sockets[0], fill.data(), fill.size()) > 0) {
     }
     check(errno == EAGAIN || errno == EWOULDBLOCK,
           "socket send buffer did not fill");
 
     nexio::util::Expected<size_t> result;
-    auto race = co_await async::when_any(write_branch(sockets.fds[0], result),
+    auto race = co_await async::when_any(write_branch(sockets[0], result),
                                          async::sleep_for(0ns));
     check(race && race->index() == 1 && cancelled(result),
           "blocked writer did not return cancellation");

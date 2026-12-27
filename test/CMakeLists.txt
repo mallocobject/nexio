@@ -1,68 +1,45 @@
-add_executable(test task_test.cpp)
+function(nexio_executable name)
+    add_executable(${name} ${ARGN})
+    target_link_libraries(${name} PRIVATE nexio::nexio)
+endfunction()
 
-target_link_libraries(test PRIVATE nexio::nexio)
-
-target_compile_definitions(test PRIVATE
-LOG_PATH="${CMAKE_CURRENT_SOURCE_DIR}/logs/")
-
-add_executable(runtime_test runtime_test.cpp)
-target_link_libraries(runtime_test PRIVATE nexio::nexio)
-
-add_executable(ready_queue_test
-    ready_queue_test.cpp
-    scheduler_test.cpp
-    idle_test.cpp
-)
-target_link_libraries(ready_queue_test PRIVATE nexio::nexio)
-target_link_options(ready_queue_test PRIVATE "LINKER:--wrap=epoll_wait")
-
-add_executable(task_migration_test task_migration_test.cpp)
-target_link_libraries(task_migration_test PRIVATE nexio::nexio)
-
-add_executable(cancel_test cancel_test.cpp)
-target_link_libraries(cancel_test PRIVATE nexio::nexio)
-
-add_executable(when_any_test when_any_test.cpp)
-target_link_libraries(when_any_test PRIVATE nexio::nexio)
-
-add_executable(expected_await_test expected_await_test.cpp)
-target_link_libraries(expected_await_test PRIVATE nexio::nexio)
-
-add_executable(logger_test logger_test.cpp)
-target_link_libraries(logger_test PRIVATE nexio::nexio)
-
-add_executable(tcp_test tcp_test.cpp)
-target_link_libraries(tcp_test PRIVATE nexio::nexio)
-
-add_executable(buffer_test buffer_test.cpp)
-target_link_libraries(buffer_test PRIVATE nexio::nexio)
-
-add_executable(http_request_test http_request_test.cpp)
-target_link_libraries(http_request_test PRIVATE nexio::nexio)
-
-add_executable(http_server_test http_server_test.cpp)
-target_link_libraries(http_server_test PRIVATE nexio::nexio)
-
-add_executable(sse_test sse_test.cpp)
-target_link_libraries(sse_test PRIVATE nexio::nexio)
-
-add_executable(radix_tree_test radix_tree_test.cpp)
-target_link_libraries(radix_tree_test PRIVATE nexio::nexio)
-
-add_executable(stream_test stream_test.cpp)
-target_link_libraries(stream_test PRIVATE nexio::nexio)
-
-add_executable(stream_write_bench stream_write_bench.cpp)
-target_link_libraries(stream_write_bench PRIVATE nexio::nexio)
+# 示例和基准单独运行，避免在回归测试中启动常驻服务。
+nexio_executable(test task_test.cpp)
+nexio_executable(main_test main.cpp)
+nexio_executable(fixed_response_bench fixed_response_bench.cpp)
+nexio_executable(stream_write_bench stream_write_bench.cpp)
 target_link_options(stream_write_bench PRIVATE "LINKER:--wrap=epoll_wait")
 
-add_executable(server_test server_test.cpp)
-target_link_libraries(server_test PRIVATE nexio::nexio)
+set(nexio_tests
+    runtime_test
+    ready_queue_test
+    task_migration_test
+    cancel_test
+    when_any_test
+    notify_test
+    expected_await_test
+    io_test
+    logger_test
+    tcp_test
+    buffer_test
+    http_request_test
+    http_server_test
+    sse_test
+    radix_tree_test
+    stream_test
+    server_test
+)
+
+add_custom_target(check)
+foreach(name IN LISTS nexio_tests)
+    nexio_executable(${name} ${name}.cpp)
+    add_custom_command(TARGET check POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E echo "Running ${name}"
+        COMMAND $<TARGET_FILE:${name}>
+        VERBATIM)
+endforeach()
+
+target_sources(ready_queue_test PRIVATE scheduler_test.cpp idle_test.cpp)
+target_link_options(ready_queue_test PRIVATE "LINKER:--wrap=epoll_wait")
 target_link_options(server_test PRIVATE
     "LINKER:--wrap=accept4" "LINKER:--wrap=epoll_create1" "LINKER:--wrap=epoll_wait")
-
-add_executable(main_test main.cpp)
-target_link_libraries(main_test PRIVATE nexio::nexio)
-
-add_executable(fixed_response_bench fixed_response_bench.cpp)
-target_link_libraries(fixed_response_bench PRIVATE nexio::nexio)

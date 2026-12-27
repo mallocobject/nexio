@@ -9,9 +9,10 @@
 #include <stop_token>
 #include <utility>
 
-namespace nexio::async::detail {
-class Loop;
+namespace nexio::async {
+class Runtime;
 
+namespace detail {
 enum class RunMode { Once, UntilIdle, Resident, Drain };
 
 struct InitialTask {
@@ -21,10 +22,6 @@ struct InitialTask {
 
 Scheduler &current_scheduler();
 Reactor &current_reactor();
-[[nodiscard]] util::Expected<> drive_loop(Loop &loop,
-                                          RunMode mode,
-                                          const std::stop_token &stop = {},
-                                          InitialTask *entry = nullptr);
 
 class Loop : util::noncopyable {
   public:
@@ -38,12 +35,12 @@ class Loop : util::noncopyable {
     }
 
     [[nodiscard]] bool has_work() const noexcept {
-        return scheduler_.has_ready() || reactor_.has_pending();
+        return has_pending() || scheduler_.has_ready();
     }
 
-    // 只检查本地就绪任务和等待记录。
+    // 用户态等待归共享调度域，I/O 等待和本地就绪队列归当前线程。
     [[nodiscard]] bool empty() const noexcept {
-        return !scheduler_.has_local_ready() && !reactor_.has_pending();
+        return !scheduler_.has_local_ready() && !has_pending();
     }
 
     [[nodiscard]] util::Expected<> prepare() {
@@ -69,10 +66,13 @@ class Loop : util::noncopyable {
   private:
     friend Scheduler &current_scheduler();
     friend Reactor &current_reactor();
-    friend util::Expected<>
-    drive_loop(Loop &, RunMode, const std::stop_token &, InitialTask *);
+    friend class nexio::async::Runtime;
 
     Loop() = default;
+
+    bool has_pending() const noexcept {
+        return reactor_.has_pending() || Coordinator::shared().has_waits();
+    }
 
     util::Expected<> drive(RunMode mode, const std::stop_token &stop = {}) {
         if (auto result = prepare(); !result) [[unlikely]] {
@@ -81,8 +81,8 @@ class Loop : util::noncopyable {
         return drive_prepared(mode, stop);
     }
 
-    util::Expected<> poll_io(Scheduler::WorkerContext &context,
-                             bool allow_wait) {
+    util::Expected<>
+    poll_io(Scheduler::WorkerContext &context, bool allow_wait, bool resident) {
         TaskList io_ready;
         reactor_.drain_local_cancellations(io_ready);
 
@@ -95,7 +95,9 @@ class Loop : util::noncopyable {
             auto park_guard = (timeout_ms != 0)
                                   ? scheduler_.park(context, reactor_.waker())
                                   : ParkGuard{};
-            if (!park_guard.can_block()) {
+            if (!park_guard.can_block() ||
+                (!resident && !reactor_.has_pending() &&
+                 !Coordinator::shared().wait_for_drain())) {
                 timeout_ms = 0;
             }
             poll_result = reactor_.poll(timeout_ms, io_ready);
@@ -124,11 +126,12 @@ class Loop : util::noncopyable {
         while (true) {
             const bool resident =
                 mode == RunMode::Resident && !stop.stop_requested();
-            const bool can_wait = resident || reactor_.has_pending();
+            const bool can_wait = resident || has_pending();
             if (!can_wait && !initial_probe && !scheduler_.has_ready()) {
                 return {};
             }
-            auto poll_result = poll_io(context, can_wait && !initial_probe);
+            auto poll_result =
+                poll_io(context, can_wait && !initial_probe, resident);
             initial_probe = false;
             if (!poll_result) [[unlikely]] {
                 // 轮询失败时，poll_io 仍可能已将取消的任务移入就绪队列。
@@ -156,11 +159,5 @@ inline Scheduler &current_scheduler() {
 inline Reactor &current_reactor() {
     return Loop::current().reactor_;
 }
-
-[[nodiscard]] inline util::Expected<> drive_loop(Loop &loop,
-                                                 RunMode mode,
-                                                 const std::stop_token &stop,
-                                                 InitialTask *entry) {
-    return loop.drive_prepared(mode, stop, entry);
-}
-} // namespace nexio::async::detail
+} // namespace detail
+} // namespace nexio::async

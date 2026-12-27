@@ -1,3 +1,4 @@
+#include "check.hpp"
 #include "nexio/async/io.hpp"
 #include "nexio/async/sleep.hpp"
 #include "nexio/async/when_any.hpp"
@@ -8,7 +9,6 @@
 #include <cstddef>
 #include <latch>
 #include <memory>
-#include <stdexcept>
 #include <stop_token>
 #include <sys/eventfd.h>
 #include <thread>
@@ -16,18 +16,13 @@
 #include <variant>
 
 namespace {
+using nexio::test::check;
 namespace async = nexio::async;
 using async::Task;
 using async::detail::Loop;
 using namespace std::chrono_literals;
 constexpr auto capacity = async::detail::LocalQueue::capacity;
 static_assert(capacity == async::detail::Scheduler::budget);
-
-void check(bool condition, const char *message) {
-    if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
 
 Task<> noop() {
     co_return;

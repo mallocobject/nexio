@@ -82,18 +82,17 @@ class Runtime : util::noncopyable {
             }
 
             auto &loop = detail::Loop::current();
-            auto drive = [&] {
-                return detail::drive_loop(
-                    loop, detail::RunMode::Resident, stop.get_token(), initial);
-            };
-            if (invoke(drive)) {
+            if (invoke([&] {
+                    return loop.drive_prepared(
+                        detail::RunMode::Resident, stop.get_token(), initial);
+                })) {
                 return;
             }
 
             stop.request_stop();
             if (loop.has_work()) {
                 invoke([&] {
-                    return detail::drive_loop(loop, detail::RunMode::Drain);
+                    return loop.drive_prepared(detail::RunMode::Drain);
                 });
             }
         }

@@ -1,3 +1,4 @@
+#include "check.hpp"
 #include "nexio/tcp/buffer.hpp"
 #include "nexio/util/expected.hpp"
 #include <cerrno>
@@ -5,8 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <fcntl.h>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/wait.h>
@@ -16,13 +17,8 @@
 
 namespace {
 using nexio::tcp::Buffer;
+using nexio::test::check;
 using namespace std::string_view_literals;
-
-void check(bool condition, const char *message) {
-    if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
 
 void check_layout(Buffer &buffer) {
     const auto capacity = buffer.capacity();

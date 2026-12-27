@@ -1,62 +1,25 @@
+#include "check.hpp"
 #include "nexio/async/io.hpp"
 #include "nexio/async/loop.hpp"
 #include "nexio/tcp/socket.hpp"
 #include "nexio/util/expected.hpp"
+#include "nexio/util/unique_fd.hpp"
 #include <arpa/inet.h>
 #include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdio>
+#include <exception>
 #include <format>
 #include <poll.h>
-#include <stdexcept>
 #include <string_view>
 #include <system_error>
-#include <utility>
 
 namespace {
 using nexio::tcp::Address;
 using nexio::tcp::Socket;
-
-void check(bool condition, const char *message) {
-    if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
-
-template <typename T>
-T require(nexio::util::Expected<T> result, const char *operation) {
-    if (!result) {
-        throw std::system_error(result.error(), operation);
-    }
-    return std::move(result).value();
-}
-
-class Fd {
-  public:
-    explicit Fd(int fd) : fd_(fd) {
-    }
-
-    Fd(const Fd &) = delete;
-    Fd &operator=(const Fd &) = delete;
-
-    ~Fd() {
-        if (fd_ >= 0) {
-            Socket{}.close(fd_);
-        }
-    }
-
-    int get() const {
-        return fd_;
-    }
-
-    void close() {
-        require(Socket{}.close(std::exchange(fd_, -1)), "close");
-    }
-
-  private:
-    int fd_;
-};
+using nexio::test::check;
+using nexio::test::require;
 
 void test_address() {
     const Address loopback{8080};
@@ -116,7 +79,7 @@ void check_fd_flags(int fd) {
 
 void test_socket_options() {
     Socket socket;
-    Fd fd{require(socket.socket(), "socket")};
+    nexio::util::UniqueFd fd{require(socket.socket(), "socket")};
     check_fd_flags(fd.get());
     require(socket.set_non_blocking(fd.get(), false), "clear O_NONBLOCK");
     check(!has_fd_flag(fd.get(), F_GETFL, O_NONBLOCK), "O_NONBLOCK still set");
@@ -155,7 +118,7 @@ void test_socket_options() {
     }
 
     const int closed_fd = fd.get();
-    fd.close();
+    require(socket.close(fd.release()), "close");
     check(::fcntl(closed_fd, F_GETFD) == -1 && errno == EBADF,
           "close did not release the descriptor");
     const auto result = socket.check_socket_error(closed_fd);
@@ -211,7 +174,7 @@ nexio::async::Task<> exchange_data(int client, int server) {
 
 void test_loopback() {
     Socket socket;
-    Fd listener{require(socket.socket(), "listener socket")};
+    nexio::util::UniqueFd listener{require(socket.socket(), "listener socket")};
     require(socket.bind(listener.get(), Address{0}),
             "bind listener to loopback");
     require(socket.listen(listener.get()), "listen");
@@ -225,7 +188,7 @@ void test_loopback() {
     check(!pending && pending.error() == std::errc::operation_would_block,
           "accept without queued connections did not report EAGAIN");
 
-    Fd client{require(socket.socket(), "client socket")};
+    nexio::util::UniqueFd client{require(socket.socket(), "client socket")};
     require(socket.connect(client.get(), endpoint),
             "initiate loopback connect");
     wait_ready(client.get(), POLLOUT);
@@ -233,7 +196,8 @@ void test_loopback() {
             "complete loopback connect");
 
     wait_ready(listener.get(), POLLIN);
-    Fd server{require(socket.accept(listener.get(), &accepted_peer), "accept")};
+    nexio::util::UniqueFd server{
+        require(socket.accept(listener.get(), &accepted_peer), "accept")};
     check_fd_flags(server.get());
 
     const auto client_local =
@@ -258,12 +222,12 @@ void test_loopback() {
 
 void test_connection_refused() {
     Socket socket;
-    Fd bound{require(socket.socket(), "bound socket")};
+    nexio::util::UniqueFd bound{require(socket.socket(), "bound socket")};
     require(socket.bind(bound.get(), Address{0}), "reserve non-listening port");
     const auto endpoint =
         require(socket.get_socket_name(bound.get()), "getsockname");
 
-    Fd client{require(socket.socket(), "client socket")};
+    nexio::util::UniqueFd client{require(socket.socket(), "client socket")};
     const auto started = socket.connect(client.get(), endpoint);
     check(started.has_value(), "non-blocking connect failed before SO_ERROR");
     wait_ready(client.get(), POLLOUT);

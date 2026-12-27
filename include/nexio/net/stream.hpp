@@ -10,14 +10,20 @@
 #include "nexio/util/noncopyable.hpp"
 #include "nexio/util/unique_fd.hpp"
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <cstddef>
 #include <fcntl.h>
+#include <span>
+#include <string_view>
 #include <sys/sendfile.h>
+#include <sys/uio.h>
+#include <unistd.h>
 #include <utility>
 
 namespace nexio::net {
 
-// 非阻塞字节流，non_block 由传递者保证
+// 调用方须传入非阻塞 fd，并串行执行同一方向的操作。
 class Stream : util::noncopyable {
   public:
     Stream(Stream &&other) noexcept
@@ -58,7 +64,7 @@ class Stream : util::noncopyable {
             co_return {};
         }
 
-        co_await co_await flush();
+        co_awaits flush();
 
         auto result = tcp::Socket::shutdown(write_fd, SHUT_WR);
         write_fd.reset();
@@ -80,21 +86,17 @@ class Stream : util::noncopyable {
             if (*result != 0) {
                 co_return *result;
             }
-            co_await co_await read_awaiter_;
+            co_awaits read_awaiter_;
         }
     }
 
     async::Task<util::Expected<>> write(std::string_view data) {
-        const char *ptr = data.data();
-        size_t remaining = data.size();
-
-        // 缓冲里没有积压时才绕过它直写 fd；否则直接写会插到积压数据前面，
+        // 仅在缓冲区为空时直写，避免新数据越过缓冲区中的旧数据。
         if (write_buf.readable_bytes() == 0) {
-            while (remaining > 0) {
-                const ssize_t n = ::write(write_fd, ptr, remaining);
+            while (!data.empty()) {
+                const ssize_t n = ::write(write_fd, data.data(), data.size());
                 if (n > 0) {
-                    ptr += n;
-                    remaining -= static_cast<size_t>(n);
+                    data.remove_prefix(static_cast<std::size_t>(n));
                     continue;
                 }
                 if (n == 0) [[unlikely]] {
@@ -105,44 +107,36 @@ class Stream : util::noncopyable {
                     continue;
                 }
                 if (errno == EWOULDBLOCK || errno == EAGAIN) {
-                    write_buf.append(ptr, remaining);
-                    remaining = 0;
                     break;
                 }
                 co_return util::Unexpected{util::from_errno(errno)};
             }
-        } else if (!data.empty()) {
-            write_buf.append(data);
+            if (data.empty()) {
+                co_return {};
+            }
         }
-
-        if (write_buf.readable_bytes() == 0) {
-            co_return {};
-        }
+        write_buf.append(data);
         co_return co_await flush();
     }
 
     async::Task<util::Expected<>>
     write_many(std::span<const std::string_view> parts) {
-        constexpr size_t kMaxIov = 8;
-
+        constexpr std::size_t kMaxIov = 8;
+        std::size_t skip = 0;
         if (write_buf.readable_bytes() == 0 && parts.size() <= kMaxIov) {
             std::array<iovec, kMaxIov> iov{};
-            size_t cnt = 0;
+            int count = 0;
             for (const auto part : parts) {
                 if (part.empty()) {
                     continue;
                 }
-                iov[cnt].iov_base = const_cast<char *>(part.data());
-                iov[cnt].iov_len = part.size();
-                ++cnt;
+                iov[count++] = {const_cast<char *>(part.data()), part.size()};
             }
 
-            size_t done = 0;
-            if (cnt > 0) {
-                const ssize_t n =
-                    ::writev(write_fd, iov.data(), static_cast<int>(cnt));
+            if (count > 0) {
+                const ssize_t n = ::writev(write_fd, iov.data(), count);
                 if (n > 0) {
-                    done = static_cast<size_t>(n);
+                    skip = static_cast<std::size_t>(n);
                 } else if (n == 0) [[unlikely]] {
                     co_return util::Unexpected{
                         util::make_error_code(util::Error::BrokenPipe)};
@@ -151,27 +145,20 @@ class Stream : util::noncopyable {
                     co_return util::Unexpected{util::from_errno(errno)};
                 }
             }
-
-            size_t skip = done;
-            for (const auto part : parts) {
-                if (skip >= part.size()) {
-                    skip -= part.size();
-                    continue;
-                }
-                write_buf.append(part.substr(skip));
-                skip = 0;
-            }
-
-            // 一次 writev 全发完
-            if (write_buf.readable_bytes() == 0) {
-                co_return {};
-            }
-        } else {
-            for (const auto part : parts) {
-                write_buf.append(part);
-            }
         }
 
+        // 跳过 writev 已写出的前缀，剩余数据按原顺序追加。
+        for (const auto part : parts) {
+            if (skip >= part.size()) {
+                skip -= part.size();
+                continue;
+            }
+            write_buf.append(part.substr(skip));
+            skip = 0;
+        }
+        if (write_buf.readable_bytes() == 0) {
+            co_return {};
+        }
         co_return co_await flush();
     }
 
@@ -238,8 +225,7 @@ class Stream : util::noncopyable {
                 continue;
             }
             if (errno == EWOULDBLOCK || errno == EAGAIN) {
-                // 等待可写
-                co_await co_await write_awaiter_;
+                co_awaits write_awaiter_;
                 continue;
             }
             co_return util::Unexpected{util::from_errno(errno)};

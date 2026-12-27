@@ -1,19 +1,14 @@
+#include "check.hpp"
 #include "nexio/http/radix_tree.hpp"
 #include <algorithm>
 #include <array>
 #include <memory>
-#include <stdexcept>
 #include <string_view>
 
 namespace {
+using nexio::test::check;
 using nexio::util::FieldMap;
 using Tree = nexio::http::detail::RadixTree<int>;
-
-void check(bool ok, const char *message) {
-    if (!ok) {
-        throw std::runtime_error(message);
-    }
-}
 
 void expect(const Tree &tree, std::string_view path, int value) {
     FieldMap params;

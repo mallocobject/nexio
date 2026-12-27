@@ -26,4 +26,6 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     target_compile_options(nexio INTERFACE -fcoroutines)
 endif()
 
-add_subdirectory(test)
+if(PROJECT_IS_TOP_LEVEL)
+    add_subdirectory(test)
+endif()

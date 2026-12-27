@@ -1,3 +1,4 @@
+#include "check.hpp"
 #include "nexio/util/logger.hpp"
 
 #include <array>
@@ -7,6 +8,7 @@
 #include <set>
 
 namespace {
+using nexio::test::check;
 
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
@@ -37,12 +39,6 @@ class LogDirectory {
 
     fs::path path;
 };
-
-void require(bool condition, const char *message) {
-    if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
 
 fs::path wait_for_bytes(const fs::path &dir, size_t bytes) {
     const auto deadline = std::chrono::steady_clock::now() + 5s;
@@ -81,14 +77,14 @@ void full_block_wakes_writer_and_shutdown_drains() {
     std::jthread second(stop, std::ref(second_drained));
     first.join();
     second.join();
-    require(first_drained && second_drained,
-            "a shutdown caller returned before the final flush");
+    check(first_drained && second_drained,
+          "a shutdown caller returned before the final flush");
 
     logger.append_message("after shutdown");
     std::ifstream file(path, std::ios::binary);
     const std::string written{std::istreambuf_iterator<char>(file),
                               std::istreambuf_iterator<char>()};
-    require(written == full + tail, "unexpected bytes after shutdown");
+    check(written == full + tail, "unexpected bytes after shutdown");
 }
 
 void partial_block_flushes_on_schedule() {
@@ -131,16 +127,16 @@ void batches_preserve_each_producers_records() {
     std::ifstream file(wait_for_bytes(dir.path, 1), std::ios::binary);
     std::array<unsigned, producer_count> next{};
     for (std::string line; std::getline(file, line);) {
-        require(!line.empty() && line.front() >= '0' &&
-                    line.front() < static_cast<char>('0' + producer_count),
-                "invalid producer in log file");
+        check(!line.empty() && line.front() >= '0' &&
+                  line.front() < static_cast<char>('0' + producer_count),
+              "invalid producer in log file");
         const auto id = static_cast<unsigned>(line.front() - '0');
-        require(next[id] < record_count && line + '\n' == record(id, next[id]),
-                "record lost, duplicated, interleaved, or reordered");
+        check(next[id] < record_count && line + '\n' == record(id, next[id]),
+              "record lost, duplicated, interleaved, or reordered");
         ++next[id];
     }
     for (const auto count : next) {
-        require(count == record_count, "missing records");
+        check(count == record_count, "missing records");
     }
 }
 
@@ -177,14 +173,14 @@ void switching_paths_drains_replaced_loggers() {
         std::ifstream file(entry.path());
         for (std::string line; std::getline(file, line);) {
             const auto separator = line.rfind('\t');
-            require(separator != std::string::npos, "malformed log line");
-            require(records.insert(line.substr(separator + 1)).second,
-                    "duplicated log line across files");
+            check(separator != std::string::npos, "malformed log line");
+            check(records.insert(line.substr(separator + 1)).second,
+                  "duplicated log line across files");
         }
     }
     for (unsigned round = 0; round < rounds; ++round) {
-        require(records.contains(std::format("round {}", round)),
-                "log line lost during path switch");
+        check(records.contains(std::format("round {}", round)),
+              "log line lost during path switch");
     }
 }
 

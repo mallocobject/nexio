@@ -116,6 +116,14 @@ class Idle : util::noncopyable {
         }
     }
 
+    // 排空结束只要求休眠线程复查退出条件，不为它们预留搜索名额。
+    void wake_all() noexcept {
+        std::lock_guard lock(mutex_);
+        for (auto *worker = sleepers_; worker; worker = worker->next_) {
+            worker->waker_();
+        }
+    }
+
   private:
     void wake_one_locked() noexcept {
         if (searchers_ || !sleepers_) {

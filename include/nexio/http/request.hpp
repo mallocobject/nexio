@@ -12,6 +12,24 @@ namespace detail {
 constexpr char ascii_lower(char c) noexcept {
     return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
 }
+
+constexpr bool ascii_equal(std::string_view a, std::string_view b) noexcept {
+    return std::ranges::equal(a, b, {}, ascii_lower, ascii_lower);
+}
+
+constexpr void skip_ows(std::string_view &s) noexcept {
+    while (s.starts_with(' ') || s.starts_with('\t')) {
+        s.remove_prefix(1);
+    }
+}
+
+constexpr std::string_view trim_ows(std::string_view s) noexcept {
+    skip_ows(s);
+    while (s.ends_with(' ') || s.ends_with('\t')) {
+        s.remove_suffix(1);
+    }
+    return s;
+}
 } // namespace detail
 
 class Request {
@@ -35,18 +53,8 @@ class Request {
             return false;
         }
         for (auto part : std::views::split(*value, ',')) {
-            std::string_view item{part};
-            const auto first = item.find_first_not_of(" \t");
-            if (first == std::string_view::npos) {
-                continue;
-            }
-            const auto last = item.find_last_not_of(" \t");
-            item = item.substr(first, last - first + 1);
-            if (std::ranges::equal(item,
-                                   token,
-                                   {},
-                                   detail::ascii_lower,
-                                   detail::ascii_lower)) {
+            if (detail::ascii_equal(detail::trim_ows(std::string_view{part}),
+                                    token)) {
                 return true;
             }
         }

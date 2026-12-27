@@ -25,7 +25,7 @@ int main() {
 [完整示例](../test/task_test.cpp) 演示 `spawn`、停止令牌与 `when_any`。在仓库根目录执行 [快速开始](../README.md#快速开始) 中的构建命令即可运行。
 
 - 聚合入口：`<nexio/nexio.hpp>`（统一导出 `async`、`tcp`、`net`、`http` 与 `util` 全部公开头文件）
-- 按需引入：`<nexio/async/runtime.hpp>`、`<nexio/async/task.hpp>`、`<nexio/async/when_any.hpp>`、`<nexio/async/io.hpp>`、`<nexio/async/sleep.hpp>`
+- 按需引入：`<nexio/async/runtime.hpp>`、`<nexio/async/task.hpp>`、`<nexio/async/when_any.hpp>`、`<nexio/async/notify.hpp>`、`<nexio/async/io.hpp>`、`<nexio/async/sleep.hpp>`
 
 ## 组件总览
 
@@ -35,6 +35,7 @@ int main() {
 | 公开原语 | `Task<T>` / `co_awaits` | `async/task.hpp` | 惰性协程任务、结果传递与基于 `Expected` 的零异常错误短路。 |
 | 公开原语 | `spawn` / `current_stop_token` | `async/task.hpp` | 向当前线程本地调度器投递独立根任务，以及获取当前协程绑定的 `std::stop_token`。 |
 | 公开原语 | `when_any` | `async/when_any.hpp` | 多分支并发竞态与结构化取消清理（内部通过 `detail::Awaitable` 适配各类等待对象）。 |
+| 公开原语 | `Notify` | `async/notify.hpp` | 同一 Runtime 内可取消的协程通知，支持唤醒一个或全部等待者。 |
 | 公开原语 | `FdEvent` / `FdAwaiter` / `read` / `write` | `async/io.hpp` | 基于 `EPOLLONESHOT` 的非阻塞 fd 等待（含 `ReadAwaiter` / `WriteAwaiter` 别名）与读写协程。 |
 | 公开原语 | `sleep_for` | `async/sleep.hpp` | 基于 `steady_clock` 的可取消定时等待。 |
 | 内部循环 | `detail::Loop` | `async/loop.hpp` | 在当前线程轮询 I/O 并调度就绪任务。 |
@@ -204,6 +205,37 @@ async::Task<> echo_once(int fd) {
   2. **错误会触发 Runtime 停机**：独立根任务返回非 `Cancelled` 错误码（包括在内部对失败的 `Expected` 使用 `co_awaits` 短路）会被视为 Worker 故障并触发整个 `Runtime` 停机；连接级或业务级错误应在任务内部处理（参考 `net::Server::serve_client`）。
   3. **异常不跨根任务传播**：独立 `spawn` 任务未捕获的异常会触发 `std::terminate()`。
 
+### `Notify`
+
+同一个 Runtime 中的协程可用 `async::Notify` 提醒彼此重新检查条件。等待、通知和触发取消的 `request_stop()` 都应在该 Runtime 的 Worker 上执行。通知不携带数据，也不累计次数。若每条消息都要处理，请另用队列保存数据。
+
+| 操作 | 行为 |
+| --- | --- |
+| `co_await notify.wait()` | 消费一次已保留的通知，或挂起等待。返回 `util::Expected<>`，取消时返回 `Error::Cancelled`。 |
+| `notify.notify_one()` | 选中最早登记的等待者。如果没有等待者，保留一次通知。连续多次空发只保留一次。 |
+| `notify.notify_all()` | 唤醒当前已登记的全部等待者，不为后续等待者新增通知，也不清除之前保留的单次通知。 |
+
+```cpp
+#include <nexio/async/notify.hpp>
+#include <nexio/async/sleep.hpp>
+#include <nexio/async/when_any.hpp>
+#include <chrono>
+
+nexio::async::Task<nexio::util::Expected<bool>>
+wait_for_update(nexio::async::Notify &changed) {
+    using namespace std::chrono_literals;
+    auto result = co_awaits nexio::async::when_any(
+        changed.wait(), nexio::async::sleep_for(1s));
+    co_return result.index() == 0;
+}
+```
+
+生产者更新共享状态后调用 `changed.notify_one()`。消费者可用上面的函数区分通知和超时。若不需要超时，直接使用 `co_awaits changed.wait()`。
+
+- `wait()` 只创建等待对象。协程挂起后才登记等待者，登记前发生的广播不会补发。多个 Worker 的实际恢复顺序可能与登记顺序不同。
+- 已取消的等待不会消费保留的通知。登记后，通知与取消由先摘下节点的一方决定结果。若通知已选中该等待者，随后取消不会退还通知，即使 `when_any` 的另一分支先完成。
+- `Notify` 必须活到所有等待和通知操作结束。若后台任务应随运行时退出，请给 `spawn` 显式传入停止令牌。未绑定令牌的等待可能阻止运行时退出。
+
 ### `when_any`
 
 `nexio::async::when_any(args...)` 并发执行多个分支并等待首个完成者，返回 `util::Expected<std::variant<...>>`（内部别名 `detail::WhenAnyResult<Ts...>`，其中 `void` 分支映射为 `std::monostate`）：
@@ -269,11 +301,11 @@ async::Task<util::Expected<int>> fetch_with_deadline() {
 
 - `prepare()`：初始化当前线程的 `epoll` 与 `eventfd`，幂等；非所属线程调用或运行中重入返回 `Error::InvalidOperation`。
 - `run(stop)`：常驻驱动，收到 `stop` 后不再空等，按 `run_until_idle` 语义排空收尾。
-- `run_until_idle()`：持续驱动直至无本地就绪任务、无全局就绪任务且无本地待决等待。**注意**：多 `Loop` 并行时，返回瞬间被其他线程窃取的任务可能仍在对端执行。
+- `run_until_idle()`：持续驱动直至本地和全局就绪队列为空、本地 Reactor 无待决事件，且共享调度域无待决的用户态等待。**注意**：多 `Loop` 并行时，返回瞬间被其他线程窃取的任务可能仍在对端执行。
 - `run_once()`：执行一轮 `Reactor::poll` 和至多一轮预算（256 次调度）的就绪任务。
 - **`empty()` 与 `has_work()` 的区别**：
-  - `empty()` **只检查**当前线程本地就绪队列和本地 Reactor，不受所属 `Coordinator` 的共享 `GlobalQueue` 影响；
-  - `has_work()` 同时检查本地就绪队列、所属 `Coordinator` 的 `GlobalQueue` 与本地 Reactor（用于停机排空）。
+  - `empty()` 检查本地就绪队列、本地 Reactor 和共享调度域的用户态等待，不受共享 `GlobalQueue` 影响；
+  - `has_work()` 还会检查所属 `Coordinator` 的 `GlobalQueue`，用于停机排空。
 
 ---
 
@@ -321,6 +353,12 @@ Runtime::Worker
 - 内部 Awaiter 可在 `await_suspend` 中调用 `current_scheduler().defer_wait(*this)` 登记一个**等待节点**，随后必须挂起。调度器借用该节点，发布时先清空 `pending_wait_`，再调用节点的 `commit_wait(TaskPromiseBase &task) noexcept`。
 
 `commit_wait` 必须在同一同步机制下复查条件并登记等待者。若通知已到达，可直接调用当前 Worker 的 `wake(task)`。节点对其他线程可见后，回调不能再访问节点或协程帧。具体等待原语负责保存通知、处理取消并保证只唤醒一次。
+
+`Notify` 将等待节点放在协程帧中，使用同一把锁处理登记、通知和取消。摘下节点后，通知方释放锁，再由当前 Worker 的调度器发布就绪任务。
+
+- 单个等待者通过 `wake_waiter` 直接进入可窃取的本地队列。即使通知者还在执行，其他 Worker 也能接手。
+- 多个等待者通过 `wake_batch` 批量入队。两条路径都复用已有的队列溢出和空闲 Worker 唤醒机制，任务可以在任意 Worker 恢复。
+- `Coordinator` 统一记录已登记的用户态等待数。调度器先发布任务，再扣减计数。停机排空时，若 Worker 只因这些等待而准备休眠，它会先登记休眠再复查计数。最后一批任务发布后，休眠中的 Worker 会被唤醒以复查退出条件。
 
 ### 就绪任务的调度顺序
 

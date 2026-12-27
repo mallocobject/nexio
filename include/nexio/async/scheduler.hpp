@@ -113,6 +113,27 @@ class Scheduler : util::noncopyable {
         schedule_next(task);
     }
 
+    void begin_wait() noexcept {
+        coordinator_.begin_wait();
+    }
+
+    // 与 begin_wait 配对。先让其他 Worker 能窃取任务，再扣减等待数。
+    void wake_waiter(TaskPromiseBase &task) noexcept {
+        mark_ready(task);
+        enqueue(task);
+        coordinator_.finish_waits(1);
+    }
+
+    void wake_waiters(TaskList &ready) noexcept {
+        const auto count = ready.size();
+        if (count == 1) {
+            wake_waiter(*ready.pop_front());
+        } else if (count > 1) {
+            wake_batch(ready);
+            coordinator_.finish_waits(count);
+        }
+    }
+
     void wake_batch(TaskList &ready) noexcept {
         if (ready.empty()) {
             return;

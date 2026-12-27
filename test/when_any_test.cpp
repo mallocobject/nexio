@@ -1,9 +1,11 @@
+#include "check.hpp"
 #include "nexio/async/awaitable.hpp"
 #include "nexio/async/io.hpp"
 #include "nexio/async/loop.hpp"
 #include "nexio/async/sleep.hpp"
 #include "nexio/nexio.hpp"
 #include "nexio/util/expected.hpp"
+#include "socket_pair.hpp"
 #include <chrono>
 #include <concepts>
 #include <coroutine>
@@ -11,7 +13,6 @@
 #include <stdexcept>
 #include <stop_token>
 #include <string_view>
-#include <sys/socket.h>
 #include <unistd.h>
 #include <utility>
 #include <variant>
@@ -19,6 +20,7 @@
 using namespace std::chrono_literals;
 
 namespace {
+using nexio::test::check;
 namespace async = nexio::async;
 
 struct MissingSuspend {
@@ -57,12 +59,6 @@ static_assert(async::detail::Awaitable<decltype(async::sleep_for(1ms))>);
 static_assert(
     std::same_as<async::detail::AwaitValue<decltype(async::sleep_for(1ms))>,
                  nexio::util::Expected<>>);
-
-void check(bool condition, const char *message) {
-    if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
 
 struct FrameGuard {
     explicit FrameGuard(bool &destroyed) : destroyed_(&destroyed) {
@@ -350,9 +346,7 @@ int main() {
     check(async::spawn(test_outer_timeout()).has_value(), "spawn failed");
     check(loop.run_until_idle().has_value(), "Loop::run_until_idle failed");
 
-    int fds[2];
-    check(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) == 0,
-          "socketpair failed");
+    auto fds = nexio::test::socket_pair();
     test_cancel_pending(loop, fds[0]);
     check(nexio::async::spawn(test_timer_wins(fds[0], fds[1])).has_value(),
           "spawn failed");
@@ -361,8 +355,6 @@ int main() {
           "spawn failed");
     check(loop.run_until_idle().has_value() && loop.empty(),
           "mixed race did not finish");
-    ::close(fds[0]);
-    ::close(fds[1]);
 
     check(async::spawn(test_scope_stop()).has_value(), "spawn failed");
     check(loop.run_until_idle().has_value() && loop.empty(),

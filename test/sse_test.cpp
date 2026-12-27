@@ -1,3 +1,4 @@
+#include "check.hpp"
 #include "nexio/async/runtime.hpp"
 #include "nexio/async/sleep.hpp"
 #include "nexio/async/task.hpp"
@@ -11,6 +12,7 @@
 #include "nexio/tcp/socket.hpp"
 #include "nexio/util/expected.hpp"
 #include "nexio/util/unique_fd.hpp"
+#include "socket_pair.hpp"
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -31,6 +33,8 @@
 #include <utility>
 
 namespace {
+using nexio::test::check;
+using nexio::test::require;
 using namespace std::chrono_literals;
 using nexio::async::Runtime;
 using nexio::async::Task;
@@ -54,32 +58,13 @@ static_assert(std::is_nothrow_move_assignable_v<Response>);
 static_assert(!std::is_copy_constructible_v<SseWriter>);
 static_assert(!std::is_move_constructible_v<SseWriter>);
 
-void check(bool ok, const char *message) {
-    if (!ok) {
-        throw std::runtime_error(message);
-    }
-}
-
-template <typename T>
-T require(Expected<T> result) {
-    if (!result) {
-        throw std::system_error(result.error());
-    }
-    return std::move(result).value();
-}
-
 struct SocketPair {
     Stream server;
     UniqueFd peer;
 };
 
 SocketPair make_pair() {
-    int fds[2]{-1, -1};
-    check(::socketpair(
-              AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds) == 0,
-          "socketpair failed");
-    UniqueFd server_fd{fds[0]};
-    UniqueFd peer_fd{fds[1]};
+    auto [server_fd, peer_fd] = nexio::test::socket_pair();
     return {require(Stream::create(std::move(server_fd))), std::move(peer_fd)};
 }
 
@@ -392,7 +377,7 @@ auto notify_disconnect(int fd) {
             auto winner = co_awaits nexio::async::when_any(
                 nexio::async::sleep_for(10s), sse.wait_disconnect());
             if (winner.index() == 1) {
-                (void)::write(fd, "D", 1);
+                write_all(fd, "D");
             }
             co_return {};
         });

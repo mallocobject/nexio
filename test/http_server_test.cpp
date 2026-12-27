@@ -1,8 +1,9 @@
+#include "check.hpp"
 #include "nexio/async/runtime.hpp"
 #include "nexio/http/server.hpp"
 #include <cstdio>
+#include <exception>
 #include <functional>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/wait.h>
@@ -16,6 +17,7 @@ using nexio::async::Task;
 using nexio::http::Request;
 using nexio::http::Response;
 using nexio::http::Server;
+using nexio::test::check;
 using nexio::util::Error;
 using nexio::util::Expected;
 using Reply = Task<Expected<Response>>;
@@ -24,12 +26,6 @@ using Handler = std::function<Reply(const Request &)>;
 static_assert(!std::is_default_constructible_v<Server>);
 static_assert(!std::is_copy_constructible_v<Server>);
 static_assert(!std::is_move_constructible_v<Server>);
-
-void check(bool ok, const char *message) {
-    if (!ok) {
-        throw std::runtime_error(message);
-    }
-}
 
 void expect_error(Server &server, Error expected) {
     const auto served = Runtime::instance().run(server.serve());
