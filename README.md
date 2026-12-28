@@ -154,16 +154,16 @@ cmake --build --preset debug --target check
 
 ## 性能表现
 
-以下是仓库记录的历史结果。服务端使用 8 个物理核，`wrk` 使用另外 12 个物理核，400 个并发连接，持续 30 秒。默认示例使用 4 个工作线程。硬件、编译参数、错误数与延迟分布见 [基准说明](docs/benchmark.md)。
+2026-12-28 使用 Nexio `148d841` 的 `main_test` 测试完整 HTTP/1.1 请求链路。服务端使用 8 个物理核，`wrk` 使用另外 12 个物理核，400 并发，每组预热 3 秒、计时 30 秒。下表各项均为三轮中位数。默认示例使用 4 个 Worker，测试副本使用 8 个。逐轮结果、测试配置和复测步骤见 [基准说明](docs/benchmark.md)。
 
 | 框架 | 架构 / 并发模型 | 长连接 QPS（P99 / `VmHWM`） | 短连接 QPS（P99 / `VmHWM`） |
 | --- | --- | --- | --- |
-| **Nexio** | C++23 协程 (`epoll`) + 工作窃取 | **671,266** (`1.31ms` / **`7.7 MiB`**) | **104,830** (**`7.55ms`** / `16.3 MiB`) |
-| **[Drogon](https://github.com/drogonframework/drogon)** v1.9.14 | C++20 (`trantor` `epoll` 回调) | **746,403** (`1.23ms` / `14.8 MiB`) | 90,884 (`20.63ms` / `3,049 MiB`¹) |
-| **[Hical](https://github.com/Hical61/Hical)** v2.7.3 | C++20 协程 (Boost.Asio + `SO_REUSEPORT`) | 628,576 (`5.19ms` / `13.3 MiB`) | **128,592** (`17.39ms` / **`12.1 MiB`**) |
-| **[Crow](https://github.com/CrowCpp/Crow)** v1.3.4 | C++17 (Standalone Asio `epoll`) | 453,045 (`1.38ms` / `6.8 MiB`) | `129,109`² (`4.52ms` / `6.5 MiB`) |
-| **[Oat++](https://github.com/oatpp/oatpp)** v1.4.0 | C++17 Async API (`Executor(5,2,1)` `epoll`) | 373,138 (`1.65ms` / `11.0 MiB`) | 47,233 (`16.96ms` / `19.0 MiB`) |
+| **Nexio** | C++23 协程 (`epoll`) + 工作窃取 | **893,319** (`0.83 ms` / `8.3 MiB`) | 84,010 (`7.05 ms` / `17.5 MiB`) |
+| **[Drogon](https://github.com/drogonframework/drogon)** v1.9.14 | C++20 (`trantor` `epoll` 回调) | 794,000 (`3.42 ms` / `14.7 MiB`) | 120,295 (`20.50 ms` / `3,982.6 MiB`) |
+| **[Hical](https://github.com/Hical61/Hical)** v2.7.3 | C++20 协程 (Boost.Asio + `SO_REUSEPORT`) | 692,844 (`1.98 ms` / `13.0 MiB`) | **163,109** (`13.17 ms` / `13.8 MiB`) |
+| **[Crow](https://github.com/CrowCpp/Crow)** | C++17 (Standalone Asio `epoll`) | 539,047 (`1.23 ms` / `6.8 MiB`) | 144,334¹ (`4.07 ms` / `6.6 MiB`) |
+| **[Oat++](https://github.com/oatpp/oatpp)** v1.4.0 | C++17 Async API (`Executor(5,2,1)` `epoll`) | 448,145 (`1.42 ms` / `9.6 MiB`) | 47,146 (`19.51 ms` / `20.7 MiB`) |
 
-¹ Drogon 短连接测试结束后，记录的常驻内存仍为 3,049 MiB。
+¹ Crow 短连接三轮共记录 13,389,386 次读取错误，该组仅供参考。
 
-² Crow 的短连接测试记录了 3,878,787 次读取错误，该项吞吐仅作参考。
+Nexio 长连接三轮吞吐均居首位。短连接吞吐由 Hical 领先，Nexio 在无 `wrk` 错误的各组中 P99 最低。

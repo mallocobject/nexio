@@ -13,47 +13,70 @@
 
 ## 完整 HTTP/1.1 协议栈压测对比
 
+2026-12-28 在同一台共享服务器上测试了 5 个框架，每个框架分别测 3 轮长连接和短连接，共 30 组。Nexio 使用 `148d841` 的 `main_test`，请求经过 HTTP 解析、路径归一化、路由匹配和响应构造。
+
+**长连接**三轮均由 Nexio 取得最高吞吐，QPS 中位数为 **893,319**，比 Drogon 高 12.5%。**短连接**三轮均由 Hical 取得最高吞吐，QPS 中位数为 **163,109**。在 `wrk` 未报告错误的组中，Nexio 的长、短连接 P99 每轮都最低。
+
 ### 测试环境与配置
 
-本节保留历史测量数据。当前 `main_test` 使用 4 个 Worker，`GET /` 返回 `text/plain; charset=utf-8`。原测试使用 8 个 Worker 和 `text/html; charset=utf-8`。比较结果时还要考虑 CPU 绑定、背景负载和编译选项。
-
-- **硬件与系统**：80 核 Intel Xeon Silver 4316，Ubuntu 24.04 / Linux 6.8，`tcp_tw_reuse = 2`
-- **编译配置**：`g++-14`，Release（`-O3 -DNDEBUG`）
-- **CPU 隔离**：同 Socket（NUMA node 0）上 20 个互不重叠的独立物理核（无超线程兄弟核共享）——服务端绑定 8 核，`wrk` 压测端绑定独立 12 核
-- **压测方式**：每种模式先预热 3s，再执行 `wrk -t12 -c400 -d30s --latency`（压测后静置 2s 采样内存与 fd），分别测试 `Connection: keep-alive` 与 `Connection: close`，统一响应 `200 OK`、`text/html; charset=utf-8`、`"Hello, World!"`
+- **主机**　双路 Intel Xeon Silver 4316，40 个物理核、80 个逻辑 CPU，Ubuntu 24.04.5，Linux 6.8.0-146-generic，`tcp_tw_reuse = 2`。
+- **CPU 绑定**　服务端使用 NUMA 0 上的 `2,7,9,10,13,44,55,58`，客户端使用 `1,12,40,43,45,46,48,51,54,56,57,59`。这 20 个逻辑 CPU 分属不同物理核。主机 1 分钟负载在各组开始和结束时的采样范围为 19.2–37.4。
+- **请求与响应**　通过回环地址访问 `GET / HTTP/1.1`，分别发送 `Connection: keep-alive` 和 `Connection: close`。每组开始前检查 `200 OK`、`text/html; charset=utf-8` 和 13 字节正文 `Hello, World!`。
+- **压测流程**　每组单独启动服务进程，用 `wrk` 4.1.0 预热 3 秒，执行 `wrk -t12 -c400 -d30s --latency`，再静置 2 秒采样。各组串行执行，逐轮调整框架顺序。第一、三轮先测长连接，第二轮先测短连接。
+- **统计口径**　吞吐、延迟、CPU、内存和 fd 各自取三轮中位数。例如，P99 取三次 `wrk` 报告的 P99 的中位数。错误数为三轮正式测试合计，预热不计入。
+- **资源采样**　进程 CPU 每占满一个逻辑 CPU 计为 100%。内存取进程峰值 `VmHWM` 和静置后的 `VmRSS`。fd 在预热前、正式测试期间（约每 100 ms）和静置后采样，峰值可能遗漏瞬时尖峰。
 
 ### 5 框架横向对比（Nexio / Drogon / Hical / Crow / Oat++）
 
-均为 8 线程完整 HTTP/1.1 解析 + 路由，同机同规格（20 个独立物理核隔离，`g++-14 -O3 -DNDEBUG`），统一关闭热路径日志并返回 `200 OK`、`text/html; charset=utf-8`、`"Hello, World!"`：
+各框架均配置 8 个工作线程，部分框架另有辅助线程。三轮使用同一组可执行文件。
 
-- **Hical v2.7.3**：`setIdleTimeout(0)`、关闭 `HICAL_ENABLE_MEMORY_TRACKING`、日志级别 `hError`（内置 `picohttpparser` + 8 线程 `SO_REUSEPORT`）
-- **Drogon v1.9.14**：`trantor` `epoll` 回调模式、`setThreadNum(8)`、日志级别 `kError`
-- **Crow v1.3.4**：Standalone Asio `epoll`、`concurrency(8)`、日志级别 `Error`
-- **Oat++ v1.4.0**：Async API（`Executor(5, 2, 1, IO_WORKER_TYPE_EVENT)` + `AsyncHttpConnectionHandler`），开启 `OATPP_DISABLE_ENV_OBJECT_COUNTERS` 与日志编译期关闭宏
-
-*(注：Nexio 与 Hical 在宿主机背景负载 `48–52` 下同窗口连续测得；Drogon、Crow、Oat++ 在同机负载 `36–46` 下同窗口连续测得。)*
+- **Nexio**　C++23 协程、工作窃取、单监听套接字和双 fd `Stream`。使用 GCC 14.2.0、Release（`-O3 -DNDEBUG`）。仅在测试副本中将默认 4 个 Worker 改为 8，并将 `GET /` 的内容类型从 `text/plain` 改为 `text/html`。
+- **[Drogon](https://github.com/drogonframework/drogon) v1.9.14**　`trantor` 的 `epoll` 回调，`setThreadNum(8)`，日志级别 `kError`。
+- **[Hical](https://github.com/Hical61/Hical) v2.7.3**　Boost.Asio 协程、`picohttpparser` 和 `SO_REUSEPORT` 并行接入。设置 `setIdleTimeout(0)`，关闭 `HICAL_ENABLE_MEMORY_TRACKING`，日志级别 `hError`，监听回环地址。
+- **[Crow](https://github.com/CrowCpp/Crow)**　Standalone Asio、`epoll`、`concurrency(8)`，日志级别 `Error`。响应头标识为 `Crow/master`，未确认发布版本。
+- **[Oat++](https://github.com/oatpp/oatpp) v1.4.0**　Async API，使用 `Executor(5, 2, 1, IO_WORKER_TYPE_EVENT)` 和 `AsyncHttpConnectionHandler`，编译时关闭对象计数和日志。
 
 #### 长连接（`Connection: keep-alive`）
 
-| 框架 | 架构 / 并发模型 | **QPS (req/s)** | Avg / P50 / P90 / P99 / Max | 8 核 CPU 分布（总 CPU） | 峰值 `VmHWM`（静置） | fd（基线 → 峰 → 静置） | 错误 |
-| --- | --- | ---: | --- | --- | ---: | --- | --- |
-| **[Drogon](https://github.com/drogonframework/drogon)** v1.9.14 | `trantor` `epoll` 回调 | **746,403** | `524us / 465us / 773us / 1.23ms / 29.09ms` | `98.1% – 98.3%` (786%) | 14.8 MiB (14.8 MiB) | `46 → 442 → 46` | 0 |
-| **Nexio** | C++23 协程 + 工作窃取 | **671,266** | `574us / 517us / 838us / 1.31ms / 26.65ms` | **`97.6% – 98.3%`** (783%) | **7.7 MiB** (7.7 MiB) | `22 → 814 → 22` | 0 |
-| **[Hical](https://github.com/Hical61/Hical)** v2.7.3 | Boost.Asio 协程 + `SO_REUSEPORT` | 628,576 | `0.90ms / 358us / 2.55ms / 5.19ms / 18.40ms` | `53.9% – 98.2%` (610%) | 13.3 MiB (13.3 MiB) | `45 → 441 → 45` | 0 |
-| **[Crow](https://github.com/CrowCpp/Crow)** v1.3.4 | Standalone Asio `epoll` | 453,045 | `870us / 746us / 1.23ms / 1.38ms / 10.76ms` | `0.0% – 98.1%` (685%) | **6.8 MiB** (6.8 MiB) | `30 → 426 → 30` | 0 |
-| **[Oat++](https://github.com/oatpp/oatpp)** v1.4.0 | Async API (`Executor(5,2,1)`) | 373,138 | `1.05ms / 910us / 1.47ms / 1.65ms / 10.30ms` | `0.3% – 98.2%` (507%) | 11.0 MiB (10.3 MiB) | `12 → 408 → 12` | 0 |
+| 框架 | 三轮 QPS | QPS 中位数 | 三轮 P99（ms） | P99 中位数（ms） | `wrk` 错误合计 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Nexio | 877,544 / 893,319 / 896,528 | **893,319** | 0.840 / 0.799 / 0.830 | **0.830** | 0 |
+| Drogon | 794,000 / 814,793 / 779,120 | 794,000 | 3.420 / 0.990 / 3.500 | 3.420 | 0 |
+| Hical | 690,122 / 692,844 / 711,353 | 692,844 | 1.960 / 1.980 / 2.440 | 1.980 | 0 |
+| Crow | 529,134 / 539,047 / 565,135 | 539,047 | 1.250 / 1.230 / 0.850 | 1.230 | 0 |
+| Oat++ | 448,145 / 454,486 / 446,050 | 448,145 | 1.420 / 1.420 / 1.230 | 1.420 | 0 |
+
+| 框架 | Avg / P50 / P90 / Max（ms） | 进程 CPU | 峰值 / 静置内存（MiB） | fd 基线 → 峰值 → 静置 |
+| --- | ---: | ---: | ---: | ---: |
+| Nexio | 0.433 / 0.419 / 0.569 / 6.850 | 795.9% | 8.3 / 8.3 | 22 → 814 → 22 |
+| Drogon | 0.570 / 0.453 / 0.810 / 16.370 | 754.9% | 14.7 / 14.7 | 46 → 442 → 46 |
+| Hical | 0.578 / 0.557 / 0.722 / 10.290 | 794.8% | 13.0 / 13.0 | 45 → 441 → 45 |
+| Crow | 0.731 / 0.691 / 0.768 / 6.300 | 696.6% | 6.8 / 6.8 | 30 → 426 → 30 |
+| Oat++ | 0.880 / 0.847 / 0.950 / 7.500 | 520.7% | 9.6 / 9.6 | 12 → 408 → 12 |
+
+长连接 15 组均无 `wrk` 错误。Nexio 的 8 个工作线程在三轮中的 CPU 使用率均在 99.3%–99.7% 之间。Nexio 服务端共记录 1,948 行 `Connection reset by peer`，集中在预热和正式压测结束时，单独统计。
 
 #### 短连接（`Connection: close`）
 
-| 框架 | 接入 / 处理特点 | **QPS (req/s)** | Avg / P50 / P90 / P99 / Max | 8 核 CPU 分布（总 CPU） | 峰值 `VmHWM`（静置） | fd（基线 → 峰 → 静置） | 错误 |
-| --- | --- | ---: | --- | --- | ---: | --- | --- |
-| **[Hical](https://github.com/Hical61/Hical)** v2.7.3 | 8 线程 `SO_REUSEPORT` 并行 accept | **128,592** | `3.29ms / 2.02ms / 8.33ms / 17.39ms / 29.67ms` | `50.6% – 67.9%` (460%) | **12.1 MiB** (12.1 MiB) | `45 → 146 → 45` | 0 |
-| **Nexio** | 单监听排空 + 工作窃取 / 双 fd | **104,830** | **`2.00ms / 1.41ms / 3.10ms / 7.55ms`** `/ 228.88ms` | **`55.6% – 56.9%`** (449%) | 16.3 MiB (15.1 MiB) | `22 → 657 → 22` | 0 |
-| **[Drogon](https://github.com/drogonframework/drogon)** v1.9.14 | `trantor` 多 EventLoop | 90,884 | `5.11ms / 3.84ms / 13.58ms / 20.63ms / 47.92ms` | `57.3% – 65.2%` (498%) | `3,049 MiB` (3,049 MiB) | `46 → 275 → 46` | 0 |
-| **[Oat++](https://github.com/oatpp/oatpp)** v1.4.0 | Async API (`Executor(5,2,1)`) | 47,233 | `3.80ms / 3.37ms / 7.80ms / 16.96ms / 47.30ms` | `17.0% – 45.1%` (298%) | 19.0 MiB (10.5 MiB) | `12 → 481 → 12` | 0 |
-| **[Crow](https://github.com/CrowCpp/Crow)** v1.3.4 | Standalone Asio `epoll` | `129,109` | `2.74ms / 2.48ms / 3.91ms / 4.52ms / 32.41ms` | `32.4% – 96.2%` (548%) | 6.5 MiB (6.5 MiB) | `30 → 349 → 30` | `read: 3,878,787` |
+| 框架 | 三轮 QPS | QPS 中位数 | 三轮 P99（ms） | P99 中位数（ms） | `wrk` 错误合计 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Hical | 174,180 / 160,634 / 163,109 | **163,109** | 11.290 / 13.170 / 15.250 | 13.170 | 0 |
+| Drogon | 116,259 / 120,295 / 127,711 | 120,295 | 20.500 / 25.860 / 18.630 | 20.500 | 0 |
+| Nexio | 84,010 / 78,307 / 85,191 | 84,010 | 7.360 / 7.050 / 6.700 | **7.050** | 0 |
+| Oat++ | 44,185 / 48,093 / 47,146 | 47,146 | 19.080 / 19.510 / 20.170 | 19.510 | 0 |
+| Crow | 141,326 / 144,334 / 159,380 | 144,334 | 4.850 / 4.070 / 3.670 | 4.070 | 13,389,386 |
 
-长连接测试中，Nexio 的 P99 为 1.31 ms，8 个核的使用率相差 0.7 个百分点。短连接测试中，Nexio 的 P99 为 7.55 ms，在无错误的各组中最低。Drogon 的短连接测试在约 273 万次建连后记录到 3,049 MiB 的常驻内存。Crow 的 3,878,834 次短连接请求中记录了 3,878,787 次读取错误，该行仅作参考。
+| 框架 | Avg / P50 / P90 / Max（ms） | 进程 CPU | 峰值 / 静置内存（MiB） | fd 基线 → 峰值 → 静置 |
+| --- | ---: | ---: | ---: | ---: |
+| Hical | 2.350 / 0.582 / 7.470 / 36.790 | 650.9% | 13.8 / 13.8 | 45 → 353 → 45 |
+| Drogon | 4.610 / 3.260 / 12.040 / 43.320 | 471.8% | 3,982.6 / 3,982.6 | 46 → 354 → 46 |
+| Nexio | 1.910 / 1.590 / 3.710 / 81.280 | 309.2% | 17.5 / 16.3 | 22 → 1190 → 22 |
+| Oat++ | 3.880 / 2.520 / 9.080 / 52.390 | 246.7% | 20.7 / 16.1 | 12 → 514 → 12 |
+| Crow | 2.600 / 2.330 / 3.590 / 18.220 | 525.4% | 6.6 / 6.6 | 30 → 411 → 30 |
+
+Crow 的短连接测试共完成 13,389,491 次请求，`wrk` 另记录 13,389,386 次读取错误。独立探测中，Crow 收到 `Connection: close` 后返回 `Connection: Keep-Alive`，随后关闭连接。该组数据仅供参考，不参与排名。
+
+Drogon 短连接测试静置 2 秒后的常驻内存中位数为 3,982.6 MiB。全部 30 组测试静置后，fd 数均回到各自的基线。
 
 ### 运行方式
 
@@ -94,16 +117,29 @@ for mode in keep-alive close; do
 done
 ```
 
-如需接近历史对比的配置，在 `test/main.cpp` 中将 `run(gateway_main(), 4)` 改为 `run(gateway_main(), 8)`，将 `hello` 的内容类型改为 `text/html; charset=utf-8`，重新编译并运行 `main_test`。根据机器拓扑用 `taskset -c` 为服务端和客户端选择不重叠的物理核，压测端采用以下参数。
+### 复测五框架对比中的 Nexio
+
+在 `test/main.cpp` 的测试副本中将 `run(gateway_main(), 4)` 改为 `run(gateway_main(), 8)`，将 `hello` 的内容类型改为 `text/html; charset=utf-8`，按上文重新编译 `main_test`。用 `lscpu -e=CPU,CORE,SOCKET,NODE` 核对拓扑，按本机情况调整以下 CPU 编号。
+
+在服务端终端启动一个新进程。
 
 ```bash
-for mode in keep-alive close; do
-    wrk -t12 -c400 -d3s -H "Connection: $mode" http://127.0.0.1:8081/
-    wrk -t12 -c400 -d30s --latency -H "Connection: $mode" http://127.0.0.1:8081/
-done
+taskset -c 2,7,9,10,13,44,55,58 ./build/release/test/main_test
 ```
 
-记录吞吐、P99、非成功响应和 Socket 错误。结束后按 `Ctrl+C` 停止服务。
+在另一个终端测试一种连接模式。将 `mode` 设为 `keep-alive` 或 `close`。
+
+```bash
+mode=keep-alive
+client_cpus=1,12,40,43,45,46,48,51,54,56,57,59
+url=http://127.0.0.1:8081/
+curl -i -H "Connection: $mode" "$url"
+taskset -c "$client_cpus" wrk -t12 -c400 -d3s -H "Connection: $mode" "$url"
+taskset -c "$client_cpus" wrk -t12 -c400 -d30s --latency -H "Connection: $mode" "$url"
+sleep 2
+```
+
+记录正式测试的吞吐、延迟、非 2xx/3xx 响应和 Socket 错误。静置采样后按 `Ctrl+C` 停止服务。每组重新启动服务，两种模式各测三轮。
 
 ---
 
