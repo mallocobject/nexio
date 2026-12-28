@@ -15,7 +15,7 @@ using Reply = async::Task<util::Expected<http::Response>>;
 Reply hello(const http::Request &) {
     co_return http::Response{}
         .with_status(200)
-        .content_type("text/plain; charset=utf-8")
+        .content_type("text/html; charset=utf-8")
         .with_body("Hello, World!");
 }
 
@@ -52,7 +52,7 @@ async::Task<util::Expected<>> gateway_main() {
 } // namespace
 
 int main() {
-    auto result = nexio::async::Runtime::instance().run(gateway_main(), 4);
+    auto result = nexio::async::Runtime::instance().run(gateway_main(), 8);
     if (!result) {
         nexio::util::LOG_ERROR("server failed: {}", result.error().message());
         return 1;

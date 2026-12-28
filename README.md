@@ -35,7 +35,7 @@
 
 ```bash
 cmake --preset debug
-cmake --build --preset debug --target test main_test
+cmake --build --preset debug --target test bench
 ./build/debug/test/test
 ```
 
@@ -44,10 +44,10 @@ cmake --build --preset debug --target test main_test
 ### 启动 HTTP 和 SSE 服务
 
 ```bash
-./build/debug/test/main_test
+./build/debug/test/bench
 ```
 
-[服务端示例](test/main.cpp) 使用 4 个工作线程，监听 `127.0.0.1:8081`。在另一个终端中测试两个路由。
+[服务端示例](test/bench.cpp) 使用 8 个工作线程，监听 `127.0.0.1:8081`。在另一个终端中测试两个路由。
 
 ```bash
 curl -sS http://127.0.0.1:8081/
@@ -75,13 +75,13 @@ curl --http1.1 -sS -N -H 'Transfer-Encoding: chunked' -H 'Expect:' \
 
 空正文会收到普通的 `400` JSON 响应。按 `Ctrl+C` 停止示例服务。更多示例见 [HTTP 路由、文件和 SSE](docs/http.md)。
 
-示例在 `gateway_main()` 中配置路由并等待 `server.serve()`，由 `Runtime::instance().run(gateway_main(), 4)` 启动。也可以用 [`server.serve()`](docs/net.md#在已有运行时中启动服务) 将监听任务与其他协程放入同一个 `when_any`。
+示例在 `gateway_main()` 中配置路由并等待 `server.serve()`，由 `Runtime::instance().run(gateway_main(), 8)` 启动。也可以用 [`server.serve()`](docs/net.md#在已有运行时中启动服务) 将监听任务与其他协程放入同一个 `when_any`。
 
 ## 接入项目
 
 ### 直接编译
 
-将下面的代码保存为 `app.cpp`。`Runtime::run` 阻塞到任务结束并完成清理。`co_awaits` 会等待异步操作并解包 `Expected`，失败时把错误码返回给调用方。
+在仓库根目录将下面的代码保存为 `app.cpp`。`Runtime::run` 阻塞到任务结束并完成清理。`co_awaits` 会等待异步操作并解包 `Expected`，失败时把错误码返回给调用方。
 
 ```cpp
 #include <nexio/async/runtime.hpp>
@@ -109,7 +109,7 @@ int main() {
 ```
 
 ```bash
-g++-14 -std=c++23 -pthread -Iinclude app.cpp -o app
+g++-14 -std=c++23 -Iinclude app.cpp -o app
 ./app
 ```
 
@@ -137,7 +137,7 @@ target_link_libraries(app PRIVATE nexio::nexio)
 | 编写 TCP Echo 服务、处理并发读写与连接上限 | [Net](docs/net.md) · `Stream`、`Server` |
 | 注册路由、接收分块请求、发送文件和 SSE | [HTTP](docs/http.md) · `Request`、`Response`、`SseWriter` |
 | 配置日志、处理错误码与文件描述符 | [Util](docs/util.md) · `Expected`、`UniqueFd`、`FieldMap` |
-| 对比完整 HTTP 请求和固定响应的成本 | [性能测试](docs/benchmark.md) · `main_test`、`fixed_response_bench` |
+| 对比五个框架的 HTTP/1.1 端到端吞吐和延迟 | [性能测试](docs/benchmark.md) · `bench`、`wrk` |
 
 可用 `#include <nexio/nexio.hpp>` 引入全部公开接口。调度器、工作窃取队列和事件循环的协作过程见 [运行时内部设计](docs/async.md#内部调度与事件机制)。
 
@@ -154,7 +154,7 @@ cmake --build --preset debug --target check
 
 ## 性能表现
 
-2026-12-28 使用 Nexio `148d841` 的 `main_test` 测试完整 HTTP/1.1 请求链路。服务端使用 8 个物理核，`wrk` 使用另外 12 个物理核，400 并发，每组预热 3 秒、计时 30 秒。下表各项均为三轮中位数。默认示例使用 4 个 Worker，测试副本使用 8 个。逐轮结果、测试配置和复测步骤见 [基准说明](docs/benchmark.md)。
+以下结果来自 Nexio `148d841` 的 HTTP/1.1 端到端测试。服务端使用 8 个物理核，`wrk` 使用另外 12 个物理核，400 并发，每组预热 3 秒、计时 30 秒。下表各项均为三轮中位数。当前示例与测试副本均使用 8 个 Worker。逐轮结果、测试配置和复测步骤见 [基准说明](docs/benchmark.md)。
 
 | 框架 | 架构 / 并发模型 | 长连接 QPS（P99 / `VmHWM`） | 短连接 QPS（P99 / `VmHWM`） |
 | --- | --- | --- | --- |

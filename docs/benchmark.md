@@ -1,19 +1,14 @@
-# 性能压测与基准说明
+# HTTP/1.1 端到端性能测试
 
 > 导航：[首页](../README.md) · [Async](./async.md) · [TCP](./tcp.md) · [Net](./net.md) · [HTTP](./http.md) · [Util](./util.md) · **Benchmark**
 
-下列两个目标都能响应 `GET /`。前者经过 HTTP 路由和响应构造，后者直接写出预先准备好的报文。两者都包含网络、系统调用和调度成本。
+Nexio 的 HTTP 压测服务由 [test/bench.cpp](../test/bench.cpp) 构建，目标名为 `bench`。`wrk` 通过回环地址请求 `GET /`，测量从发送请求到收到响应的吞吐量和延迟。服务端处理链路如下。
 
-| 目标程序 | 源码位置 | 覆盖链路 | 每连接资源 | 评估目的 |
-| --- | --- | --- | --- | --- |
-| `main_test` | [test/main.cpp](../test/main.cpp) | `http::Server` → `net::Stream` 双 fd → `Parser` → 路径归一化 → `RadixTree` → `Response`/`Sender` | 2 个 fd + 读写 `tcp::Buffer` | 真实 HTTP/1.1 全协议栈端到端吞吐与延迟 |
-| `fixed_response_bench` | [test/fixed_response_bench.cpp](../test/fixed_response_bench.cpp) | `async::Runtime` → `Socket::accept` → `async::read` / `async::write` 静态报文 | 1 个 fd + 4 KiB 协程帧缓冲 | 观察省去通用解析、路由及响应构造后的吞吐 |
-
----
+`http::Server` → `net::Stream` → `Parser` → 路径归一化 → `RadixTree` 路由匹配 → `Response` / `Sender`
 
 ## 完整 HTTP/1.1 协议栈压测对比
 
-2026-12-28 在同一台共享服务器上测试了 5 个框架，每个框架分别测 3 轮长连接和短连接，共 30 组。Nexio 使用 `148d841` 的 `main_test`，请求经过 HTTP 解析、路径归一化、路由匹配和响应构造。
+在同一台共享服务器上测试了 5 个框架，每个框架分别测 3 轮长连接和短连接，共 30 组。Nexio 的结果来自提交 `148d841` 的测试副本，使用 8 个 Worker。
 
 **长连接**三轮均由 Nexio 取得最高吞吐，QPS 中位数为 **893,319**，比 Drogon 高 12.5%。**短连接**三轮均由 Hical 取得最高吞吐，QPS 中位数为 **163,109**。在 `wrk` 未报告错误的组中，Nexio 的长、短连接 P99 每轮都最低。
 
@@ -30,7 +25,7 @@
 
 各框架均配置 8 个工作线程，部分框架另有辅助线程。三轮使用同一组可执行文件。
 
-- **Nexio**　C++23 协程、工作窃取、单监听套接字和双 fd `Stream`。使用 GCC 14.2.0、Release（`-O3 -DNDEBUG`）。仅在测试副本中将默认 4 个 Worker 改为 8，并将 `GET /` 的内容类型从 `text/plain` 改为 `text/html`。
+- **Nexio**　C++23 协程、工作窃取、单监听套接字和双 fd `Stream`。使用 GCC 14.2.0、Release（`-O3 -DNDEBUG`）。当前 `bench.cpp` 的 Worker 数和响应内容与本次测试一致。
 - **[Drogon](https://github.com/drogonframework/drogon) v1.9.14**　`trantor` 的 `epoll` 回调，`setThreadNum(8)`，日志级别 `kError`。
 - **[Hical](https://github.com/Hical61/Hical) v2.7.3**　Boost.Asio 协程、`picohttpparser` 和 `SO_REUSEPORT` 并行接入。设置 `setIdleTimeout(0)`，关闭 `HICAL_ENABLE_MEMORY_TRACKING`，日志级别 `hError`，监听回环地址。
 - **[Crow](https://github.com/CrowCpp/Crow)**　Standalone Asio、`epoll`、`concurrency(8)`，日志级别 `Error`。响应头标识为 `Crow/master`，未确认发布版本。
@@ -78,56 +73,27 @@ Crow 的短连接测试共完成 13,389,491 次请求，`wrk` 另记录 13,389,3
 
 Drogon 短连接测试静置 2 秒后的常驻内存中位数为 3,982.6 MiB。全部 30 组测试静置后，fd 数均回到各自的基线。
 
-### 运行方式
+## 复测 Nexio
 
-在仓库根目录执行以下命令。两个示例默认都监听 `127.0.0.1:8081`，切换前请先按 `Ctrl+C` 停止正在运行的服务。
+### 构建并启动服务
 
-```bash
-cmake --preset release
-cmake --build --preset release --target main_test
-./build/release/test/main_test
-```
-
----
-
-## 固定响应基准（`fixed_response_bench`）
-
-`fixed_response_bench` 仅用于无请求体的 `GET / HTTP/1.1` 压测，识别请求头边界与 `Connection: close`，响应固定为 `Hello, World!`。
-
-### 启动服务
-
-两个可选参数依次是 Worker 数与端口，默认使用 `1` 个 Worker，监听 `127.0.0.1:8081`：
+在仓库根目录使用 Release 预设构建。服务默认使用 8 个 Worker，监听 `127.0.0.1:8081`。
 
 ```bash
 cmake --preset release
-cmake --build --preset release --target fixed_response_bench
-./build/release/test/fixed_response_bench 4 8081
+cmake --build --preset release --target bench
 ```
 
-## 用 `wrk` 测试两种服务
-
-另开一个终端，先用 `curl -i http://127.0.0.1:8081/` 确认收到 `200 OK` 和 `Hello, World!`。以下命令使用 4 个压测线程，分别测试两种连接方式与两档并发，先预热 3 秒再计时 30 秒。需要预先安装 `wrk`。
+以下 CPU 编号来自上面的测试主机。先用 `lscpu -e=CPU,CORE,SOCKET,NODE` 核对本机拓扑，为服务端和 `wrk` 选择同一 NUMA 节点上互不重叠的物理核，再分别调整两个终端的 CPU 列表。
 
 ```bash
-for mode in keep-alive close; do
-    for connections in 100 1000; do
-        wrk -t4 -c "$connections" -d3s -H "Connection: $mode" http://127.0.0.1:8081/
-        wrk -t4 -c "$connections" -d30s --latency -H "Connection: $mode" http://127.0.0.1:8081/
-    done
-done
+server_cpus=2,7,9,10,13,44,55,58
+taskset -c "$server_cpus" ./build/release/test/bench
 ```
 
-### 复测五框架对比中的 Nexio
+### 用 `wrk` 测试长连接和短连接
 
-在 `test/main.cpp` 的测试副本中将 `run(gateway_main(), 4)` 改为 `run(gateway_main(), 8)`，将 `hello` 的内容类型改为 `text/html; charset=utf-8`，按上文重新编译 `main_test`。用 `lscpu -e=CPU,CORE,SOCKET,NODE` 核对拓扑，按本机情况调整以下 CPU 编号。
-
-在服务端终端启动一个新进程。
-
-```bash
-taskset -c 2,7,9,10,13,44,55,58 ./build/release/test/main_test
-```
-
-在另一个终端测试一种连接模式。将 `mode` 设为 `keep-alive` 或 `close`。
+在另一个终端运行以下命令。每组选择一种连接模式，长连接用 `mode=keep-alive`，短连接用 `mode=close`。先用 `curl` 确认响应为 `200 OK`、`text/html; charset=utf-8` 和 `Hello, World!`，再预热 3 秒，正式测量 30 秒。
 
 ```bash
 mode=keep-alive

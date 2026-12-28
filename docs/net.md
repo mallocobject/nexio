@@ -179,4 +179,4 @@ int main() {
 - [tcp.md](./tcp.md)：底层 `Address`、`Socket` 与 `Buffer` 说明。
 - [http.md](./http.md)：基于 `net::Server` 构建的 HTTP/1.1 与 SSE 扩展层。
 - [util.md](./util.md)：Util 基础层 `UniqueFd`、`Expected`/`Error` 与异步日志说明。
-- [benchmark.md](./benchmark.md)：性能压测结果与固定响应基准说明。
+- [benchmark.md](./benchmark.md)：HTTP/1.1 端到端压测结果与复测步骤。

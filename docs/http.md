@@ -6,7 +6,7 @@
 
 ## 路由、回显和文件下载
 
-在仓库根目录将下面的程序保存为 `http.cpp`。程序监听 `127.0.0.1:8082`，与 [README 的 SSE 示例](../test/main.cpp) 使用不同端口。
+在仓库根目录将下面的程序保存为 `http.cpp`。程序监听 `127.0.0.1:8082`，与 [README 的 SSE 示例](../test/bench.cpp) 使用不同端口。
 
 ```cpp
 #include <nexio/async/runtime.hpp>
@@ -169,7 +169,7 @@ curl -fsS http://127.0.0.1:8082/readme | cmp - README.md
 
 ### SSE 示例与断连取消
 
-[可运行的 SSE 示例](../test/main.cpp) 注册了 `POST /v1/chat`。启动命令和 curl 输出见 [快速开始](../README.md#快速开始)。示例把请求正文当作文本回显，不解析 JSON，也不调用模型。
+[可运行的 SSE 示例](../test/bench.cpp) 注册了 `POST /v1/chat`。启动命令和 curl 输出见 [快速开始](../README.md#快速开始)。示例把请求正文当作文本回显，不解析 JSON，也不调用模型。
 
 下面的独立程序演示如何发送带名称和 ID 的事件。在仓库根目录保存为 `sse.cpp`，使用端口 `8083`。
 
@@ -261,4 +261,4 @@ g++-14 -std=c++23 -pthread -Iinclude sse.cpp -o sse
 - [tcp.md](./tcp.md)：TCP 层 `Address`、`Socket` 与 `Buffer` 说明。
 - [net.md](./net.md)：Net 层双 fd 异步 `Stream` 与 `Server` 基类说明。
 - [util.md](./util.md)：Util 基础层异步日志、`Expected`/`Error` 与 `FieldMap` 说明。
-- [benchmark.md](./benchmark.md)：性能压测结果与固定响应基准说明。
+- [benchmark.md](./benchmark.md)：HTTP/1.1 端到端压测结果与复测步骤。

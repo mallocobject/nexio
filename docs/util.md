@@ -152,4 +152,4 @@ I/O 和网络接口使用 `util::Expected<T>`（即 `std::expected<T, std::error
 - [tcp.md](./tcp.md)：TCP 层 `Address`、`Socket` 与 `Buffer` 说明。
 - [net.md](./net.md)：Net 层双 fd 异步 `Stream` 与通用多线程 `Server` 说明。
 - [http.md](./http.md)：HTTP/1.1 服务端、路由与 SSE 流式推送说明。
-- [benchmark.md](./benchmark.md)：性能压测结果与固定响应基准说明。
+- [benchmark.md](./benchmark.md)：HTTP/1.1 端到端压测结果与复测步骤。

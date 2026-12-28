@@ -5,8 +5,7 @@ endfunction()
 
 # 示例和基准单独运行，避免在回归测试中启动常驻服务。
 nexio_executable(test task_test.cpp)
-nexio_executable(main_test main.cpp)
-nexio_executable(fixed_response_bench fixed_response_bench.cpp)
+nexio_executable(bench bench.cpp)
 nexio_executable(stream_write_bench stream_write_bench.cpp)
 target_link_options(stream_write_bench PRIVATE "LINKER:--wrap=epoll_wait")
 
