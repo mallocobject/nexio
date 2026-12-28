@@ -132,7 +132,7 @@ target_link_libraries(app PRIVATE nexio::nexio)
 
 | 我要做什么 | 入口 |
 | --- | --- |
-| 启动运行时、等待任务或通知、处理超时与取消 | [Async](docs/async.md) · `Runtime`、`Task`、`spawn`、`Notify`、`when_any` |
+| 启动运行时、等待任务、收发消息、处理超时与取消 | [Async](docs/async.md) · `Runtime`、`Task`、`spawn`、`Notify`、`mpsc::channel`、`when_any` |
 | 创建 IPv4 套接字、管理读写缓冲区 | [TCP](docs/tcp.md) · `Address`、`Socket`、`Buffer` |
 | 编写 TCP Echo 服务、处理并发读写与连接上限 | [Net](docs/net.md) · `Stream`、`Server` |
 | 注册路由、接收分块请求、发送文件和 SSE | [HTTP](docs/http.md) · `Request`、`Response`、`SseWriter` |

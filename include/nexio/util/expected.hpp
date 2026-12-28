@@ -20,6 +20,9 @@ enum class Error : int {
     InsufficientData = 11, // 可读数据不足，保留原有错误码
     InvalidAddress,        // 地址格式无效
     InvalidRoute,          // 路由注册失败
+    ChannelClosed,         // 通道已关闭
+    ChannelFull,           // 通道暂时无空位
+    ChannelEmpty,          // 通道暂时无消息
 };
 
 namespace detail {
@@ -59,6 +62,12 @@ inline const std::error_category &error_category() {
                 return "Invalid address";
             case InvalidRoute:
                 return "Route registration failed";
+            case ChannelClosed:
+                return "Channel closed";
+            case ChannelFull:
+                return "Channel full";
+            case ChannelEmpty:
+                return "Channel empty";
             default:
                 return "Unknown core error";
             }

@@ -25,7 +25,7 @@ int main() {
 [完整示例](../test/task_test.cpp) 演示 `spawn`、停止令牌与 `when_any`。在仓库根目录执行 [快速开始](../README.md#快速开始) 中的构建命令即可运行。
 
 - 聚合入口：`<nexio/nexio.hpp>`（统一导出 `async`、`tcp`、`net`、`http` 与 `util` 全部公开头文件）
-- 按需引入：`<nexio/async/runtime.hpp>`、`<nexio/async/task.hpp>`、`<nexio/async/when_any.hpp>`、`<nexio/async/notify.hpp>`、`<nexio/async/io.hpp>`、`<nexio/async/sleep.hpp>`
+- 按需引入：`<nexio/async/runtime.hpp>`、`<nexio/async/task.hpp>`、`<nexio/async/when_any.hpp>`、`<nexio/async/notify.hpp>`、`<nexio/async/mpsc.hpp>`、`<nexio/async/io.hpp>`、`<nexio/async/sleep.hpp>`
 
 ## 组件总览
 
@@ -36,6 +36,7 @@ int main() {
 | 公开原语 | `spawn` / `current_stop_token` | `async/task.hpp` | 向当前线程本地调度器投递独立根任务，以及获取当前协程绑定的 `std::stop_token`。 |
 | 公开原语 | `when_any` | `async/when_any.hpp` | 多分支并发竞态与结构化取消清理（内部通过 `detail::Awaitable` 适配各类等待对象）。 |
 | 公开原语 | `Notify` | `async/notify.hpp` | 同一 Runtime 内可取消的协程通知，支持唤醒一个或全部等待者。 |
+| 公开原语 | `mpsc::channel<T>` | `async/mpsc.hpp` | 有界多生产者、单消费者通道，支持异步收发、背压和非消费式可读等待。 |
 | 公开原语 | `FdEvent` / `FdAwaiter` / `read` / `write` | `async/io.hpp` | 基于 `EPOLLONESHOT` 的非阻塞 fd 等待（含 `ReadAwaiter` / `WriteAwaiter` 别名）与读写协程。 |
 | 公开原语 | `sleep_for` | `async/sleep.hpp` | 基于 `steady_clock` 的可取消定时等待。 |
 | 内部循环 | `detail::Loop` | `async/loop.hpp` | 在当前线程轮询 I/O 并调度就绪任务。 |
@@ -207,7 +208,7 @@ async::Task<> echo_once(int fd) {
 
 ### `Notify`
 
-同一个 Runtime 中的协程可用 `async::Notify` 提醒彼此重新检查条件。等待、通知和触发取消的 `request_stop()` 都应在该 Runtime 的 Worker 上执行。通知不携带数据，也不累计次数。若每条消息都要处理，请另用队列保存数据。
+同一个 Runtime 中的协程可用 `async::Notify` 提醒彼此重新检查条件。等待、通知和触发取消的 `request_stop()` 都应在该 Runtime 的 Worker 上执行。通知不携带数据，也不累计次数。若每条消息都要处理，可使用下节的 `mpsc::channel<T>`。
 
 | 操作 | 行为 |
 | --- | --- |
@@ -235,6 +236,48 @@ wait_for_update(nexio::async::Notify &changed) {
 - `wait()` 只创建等待对象。协程挂起后才登记等待者，登记前发生的广播不会补发。多个 Worker 的实际恢复顺序可能与登记顺序不同。
 - 已取消的等待不会消费保留的通知。登记后，通知与取消由先摘下节点的一方决定结果。若通知已选中该等待者，随后取消不会退还通知，即使 `when_any` 的另一分支先完成。
 - `Notify` 必须活到所有等待和通知操作结束。若后台任务应随运行时退出，请给 `spawn` 显式传入停止令牌。未绑定令牌的等待可能阻止运行时退出。
+
+### 有界 MPSC 通道
+
+`auto [tx, rx] = async::mpsc::channel<T>(capacity);` 创建一个按消息条数限制容量的 FIFO。调用方须保证 `capacity > 0`，Debug 构建会检查这一前提。`T` 须支持无异常移动构造，允许使用仅可移动的消息类型。
+
+- `Sender<T>` 可复制。多个生产者可以并发发送。队列满时，发送协程挂起。消费者每取出一条消息，就将最早登记的等待发送者的消息补入空位，再唤醒该发送者。
+- `Receiver<T>` 只能移动。请串行调用接收操作。已有接收者挂起时，再次接收或等待可读会返回 `Error::AlreadyStarted`。
+- 收发、关闭、释放端点和触发取消都应由同一 Runtime 的 Worker 执行。最后一个发送端及未完成的发送操作都释放后，通道自动关闭。接收端仍可读完队列中的消息。
+
+| 操作 | 行为 |
+| --- | --- |
+| `co_await tx.send(value)` | 按值接管消息，返回 `util::Expected<>`。成功表示已入队或直接交给接收者，关闭时返回 `Error::ChannelClosed`。 |
+| `tx.try_send(std::move(value))` | 立即尝试发送。队满返回 `Error::ChannelFull`，关闭返回 `Error::ChannelClosed`。失败时保留传入的值。 |
+| `co_await rx.recv()` | 返回 `util::Expected<std::optional<T>>`。队列为空时等待消息，关闭且排空后返回 `std::nullopt`。 |
+| `rx.try_recv()` | 立即尝试接收。通道开放且暂无消息时返回 `Error::ChannelEmpty`，其余成功结果与 `recv()` 一致。 |
+| `co_await rx.wait_readable()` | 有消息或通道关闭时返回成功，不取出消息。可重复等待。 |
+| `rx.close()` | 拒绝新消息，唤醒等待者，保留队列供接收端排空。销毁接收端会丢弃未读消息。 |
+| `tx.is_closed()`、`rx.is_closed()` | 查询通道是否已关闭。关闭时仍可能有未读消息。 |
+
+普通消费者可直接用 `while (auto item = co_awaits rx.recv())` 消费到通道关闭。若还要同时等待超时或断连，把 **`wait_readable()` 放入 `when_any`**，等可读分支获胜后再调用 `try_recv()`。
+
+```cpp
+#include <nexio/async/mpsc.hpp>
+#include <nexio/async/sleep.hpp>
+#include <nexio/async/when_any.hpp>
+#include <chrono>
+#include <optional>
+
+nexio::async::Task<nexio::util::Expected<std::optional<int>>>
+recv_with_timeout(nexio::async::mpsc::Receiver<int> &rx) {
+    using namespace nexio;
+    using namespace std::chrono_literals;
+    auto winner = co_awaits async::when_any(rx.wait_readable(),
+                                            async::sleep_for(1s));
+    if (winner.index() == 1) {
+        co_return util::Unexpected{util::make_error_code(util::Error::Timeout)};
+    }
+    co_return rx.try_recv();
+}
+```
+
+等待被取消时返回 `Error::Cancelled`。消息交接和取消在同一把锁下决定先后，已完成的收发不会回滚。`when_any` 在分支完成回调中选出赢家，直接传入 `recv()` 或 `send()` 可能在其他分支获胜前已经取出或提交消息。上例即使超时，消息也会留给下一次接收。更多示例见 [MPSC 回归测试](../test/mpsc_test.cpp)。
 
 ### `when_any`
 
@@ -352,13 +395,15 @@ Runtime::Worker
 - `co_await Task` 和 `when_any` 通过 `defer_child` 将一个或多个**子任务**暂存到 `pending_children_`。发布后，其他 Worker 才能取走这些子任务。
 - 内部 Awaiter 可在 `await_suspend` 中调用 `current_scheduler().defer_wait(*this)` 登记一个**等待节点**，随后必须挂起。调度器借用该节点，发布时先清空 `pending_wait_`，再调用节点的 `commit_wait(TaskPromiseBase &task) noexcept`。
 
-`commit_wait` 必须在同一同步机制下复查条件并登记等待者。若通知已到达，可直接调用当前 Worker 的 `wake(task)`。节点对其他线程可见后，回调不能再访问节点或协程帧。具体等待原语负责保存通知、处理取消并保证只唤醒一次。
+`commit_wait` 必须在同一同步机制下复查条件并登记等待者。节点对其他线程可见后，回调不能再访问节点或协程帧。具体等待原语负责处理取消并保证只唤醒一次。
 
-`Notify` 将等待节点放在协程帧中，使用同一把锁处理登记、通知和取消。摘下节点后，通知方释放锁，再由当前 Worker 的调度器发布就绪任务。
+`Notify` 和 `mpsc` 都将等待节点放在协程帧中，各自用一把锁处理登记、唤醒和取消。`mpsc` 在这把锁下同时检查队列和关闭状态，登记一个接收等待者或多个发送等待者。摘下节点并释放锁后，当前 Worker 的调度器发布就绪任务。
 
-- 单个等待者通过 `wake_waiter` 直接进入可窃取的本地队列。即使通知者还在执行，其他 Worker 也能接手。
-- 多个等待者通过 `wake_batch` 批量入队。两条路径都复用已有的队列溢出和空闲 Worker 唤醒机制，任务可以在任意 Worker 恢复。
-- `Coordinator` 统一记录已登记的用户态等待数。调度器先发布任务，再扣减计数。停机排空时，若 Worker 只因这些等待而准备休眠，它会先登记休眠再复查计数。最后一批任务发布后，休眠中的 Worker 会被唤醒以复查退出条件。
+- 复查时若操作已能完成，直接调用 `wake(task)`，无需增减计数。只有确实需要等待时，才调用 `begin_wait()` 增加 `Coordinator` 的用户态等待计数并登记节点。
+- 单个等待者由 `wake_waiter()` 标记为 `Ready`，放入当前 Worker 可被窃取的本地队列，再调用 `finish_waits(1)`。即使通知者仍在执行，其他 Worker 也能接手。
+- `Notify::notify_all()` 和通道关闭通过 `wake_waiters()` 处理摘下的等待者。只有一个时转交 `wake_waiter()`，有多个时先调用 `wake_batch()` 批量入队，再调用 `finish_waits(count)`。`wake_batch()` 本身不修改等待计数，`Loop` 也用它发布 Reactor 收集的 I/O 和定时器任务。
+
+停机排空时，若 Worker 只因这些等待而准备休眠，它会先登记休眠再复查计数。最后一批任务发布后，休眠中的 Worker 会被唤醒以复查退出条件。
 
 ### 就绪任务的调度顺序
 
@@ -372,7 +417,7 @@ Runtime::Worker
 `Idle::WorkerState::prev_` 指向引用当前节点的指针，即链表头或前一节点的 `next_`。持有互斥锁时，`unlink()` 可以直接更新该指针，在常数时间内摘除任意休眠线程。
 
 - 发布任务后，`notify_one` 先执行 `seq_cst` 屏障，再检查 `can_wake_`。休眠侧在最后一个搜索者离开后打开唤醒标志，执行对应屏障，再复查队列，覆盖窃取失败到休眠登记之间的发布。
-- `wake_batch` 会为当前空闲线程留一个任务。有额外的本地工作或全局任务时才通知其他线程。
+- `wake_batch()` 批量入队后调用 `notify_batch()`。若当前 Worker 的 `run_next_` 为空，通知判断会为它预留一个本地任务。有额外的本地工作或全局任务时才通知其他线程。
 - 一次通知最多唤醒一个休眠线程，并为它预留搜索名额。最后一个搜索者调用 `finish_search` 时，如果还有休眠线程，就会唤醒其中一个继续搜索。
 
 ### Reactor 与取消机制

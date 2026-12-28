@@ -99,9 +99,12 @@ I/O 和网络接口使用 `util::Expected<T>`（即 `std::expected<T, std::error
   - `Timeout`、`Cancelled`、`BrokenPipe`、`ConnectionReset`、`ConnectionAborted`
   - `AlreadyStarted`、`InvalidOperation`、`ResourceExhausted`
   - `EmptyTask`、`InsufficientData`、`InvalidAddress`、`InvalidRoute`
+  - `ChannelClosed`、`ChannelFull`、`ChannelEmpty`
 - **构造与系统错误转换**：
   - `util::make_error_code(Error)`：生成 `"NexioCoreError"` 类别的 `std::error_code`。
   - `util::from_errno(int err)`：将 `ETIMEDOUT`、`ECANCELED`、`EPIPE`、`ECONNRESET`、`EMFILE` / `ENFILE` / `ENOSPC` / `ENOBUFS` / `ENOMEM`、`EEXIST`、`ENOENT` / `EBADF` / `EPERM` 映射为统一的 `util::Error`；其余 `errno` 透传 `std::system_category()`。
+
+在 [MPSC 通道](./async.md#有界-mpsc-通道) 中，向已关闭的通道发送消息会返回 `ChannelClosed`。通道仍开放时，`try_send()` 在队满时返回 `ChannelFull`，`try_recv()` 在队空时返回 `ChannelEmpty`。通道关闭且排空后，接收操作成功返回 `std::nullopt`。
 
 ---
 

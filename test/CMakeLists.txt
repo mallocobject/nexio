@@ -17,6 +17,7 @@ set(nexio_tests
     cancel_test
     when_any_test
     notify_test
+    mpsc_test
     expected_await_test
     io_test
     logger_test
