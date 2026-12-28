@@ -241,7 +241,7 @@ wait_for_update(nexio::async::Notify &changed) {
 
 `auto [tx, rx] = async::mpsc::channel<T>(capacity);` 创建一个按消息条数限制容量的 FIFO。调用方须保证 `capacity > 0`，Debug 构建会检查这一前提。`T` 须支持无异常移动构造，允许使用仅可移动的消息类型。
 
-- `Sender<T>` 可复制。多个生产者可以并发发送。队列满时，发送协程挂起。消费者每取出一条消息，就将最早登记的等待发送者的消息补入空位，再唤醒该发送者。
+- `Sender<T>` 可复制。多个生产者可以用各自的副本并发发送。调用 `reset()` 时不能并发访问同一个 `Sender` 对象。队列满时，发送协程挂起。消费者每取出一条消息，就将最早登记的等待发送者的消息补入空位，再唤醒该发送者。
 - `Receiver<T>` 只能移动。请串行调用接收操作。已有接收者挂起时，再次接收或等待可读会返回 `Error::AlreadyStarted`。
 - 收发、关闭、释放端点和触发取消都应由同一 Runtime 的 Worker 执行。最后一个发送端及未完成的发送操作都释放后，通道自动关闭。接收端仍可读完队列中的消息。
 
@@ -249,13 +249,67 @@ wait_for_update(nexio::async::Notify &changed) {
 | --- | --- |
 | `co_await tx.send(value)` | 按值接管消息，返回 `util::Expected<>`。成功表示已入队或直接交给接收者，关闭时返回 `Error::ChannelClosed`。 |
 | `tx.try_send(std::move(value))` | 立即尝试发送。队满返回 `Error::ChannelFull`，关闭返回 `Error::ChannelClosed`。失败时保留传入的值。 |
+| `tx.reset()` | 释放当前发送端，可重复调用。其他副本和已创建的 `send()` 操作仍有效。用已重置的发送端发送会返回 `Error::ChannelClosed`。 |
 | `co_await rx.recv()` | 返回 `util::Expected<std::optional<T>>`。队列为空时等待消息，关闭且排空后返回 `std::nullopt`。 |
 | `rx.try_recv()` | 立即尝试接收。通道开放且暂无消息时返回 `Error::ChannelEmpty`，其余成功结果与 `recv()` 一致。 |
 | `co_await rx.wait_readable()` | 有消息或通道关闭时返回成功，不取出消息。可重复等待。 |
 | `rx.close()` | 拒绝新消息，唤醒等待者，保留队列供接收端排空。销毁接收端会丢弃未读消息。 |
-| `tx.is_closed()`、`rx.is_closed()` | 查询通道是否已关闭。关闭时仍可能有未读消息。 |
+| `tx.is_closed()` | 当前发送端已重置或通道已关闭时返回 `true`。 |
+| `rx.is_closed()` | 通道已关闭时返回 `true`。此时仍可能有未读消息。 |
 
-普通消费者可直接用 `while (auto item = co_awaits rx.recv())` 消费到通道关闭。若还要同时等待超时或断连，把 **`wait_readable()` 放入 `when_any`**，等可读分支获胜后再调用 `try_recv()`。
+#### 两个生产者，一个消费者
+
+两个生产者分别发送 1 到 3 和 4 到 6，入口协程接收消息并求和。通道最多缓存两条消息。
+
+将下面的代码保存为仓库根目录下的 `channel.cpp`。
+
+```cpp
+#include <nexio/async/mpsc.hpp>
+#include <nexio/async/runtime.hpp>
+#include <iostream>
+
+using namespace nexio;
+
+async::Task<util::Expected<>> produce(async::mpsc::Sender<int> tx, int first) {
+    for (int i = 0; i < 3; ++i) {
+        co_awaits tx.send(first + i);
+    }
+    co_return {};
+}
+
+async::Task<util::Expected<>> app() {
+    auto [tx, rx] = async::mpsc::channel<int>(2);
+    for (int first : {1, 4}) {
+        (void)async::spawn(produce(tx, first));
+    }
+    tx.reset();
+
+    int sum = 0;
+    while (auto item = co_awaits rx.recv()) {
+        sum += *item;
+    }
+    std::cout << "sum = " << sum << '\n';
+    co_return {};
+}
+
+int main() {
+    return async::Runtime::instance().run(app(), 2) ? 0 : 1;
+}
+```
+
+```bash
+g++-14 -std=c++23 -Iinclude channel.cpp -o channel
+./channel
+```
+
+消息可能交错到达，最终输出为 `sum = 21`。
+
+- `spawn()` 同步提交任务，立即返回。这里直接传入新建的非空任务，因此用 `(void)` 忽略提交结果。
+- 每个生产者持有一份 `tx` 副本。入口协程调用 `tx.reset()` 释放自己的发送端。两个生产者退出后，通道自动关闭，消费者读完剩余消息后结束循环。省略 `reset()` 会让消费者在读完六条消息后继续等待。
+
+#### 等待消息或超时
+
+若还要同时等待超时或断连，把 `wait_readable()` 放入 `when_any`，等可读分支获胜后再调用 `try_recv()`。将下面的函数放在上例的 `app()` 之前，把循环条件中的 `rx.recv()` 换成 `recv_with_timeout(rx)`，即可为每次接收设置 1 秒超时。
 
 ```cpp
 #include <nexio/async/mpsc.hpp>

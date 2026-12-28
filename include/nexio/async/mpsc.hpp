@@ -259,6 +259,12 @@ struct Operation {
 
         template <typename P>
         bool await_suspend(std::coroutine_handle<P> caller) noexcept {
+            if constexpr (op == Op::Send) {
+                if (!operation.owner) {
+                    node.error = Error::ChannelClosed;
+                    return false;
+                }
+            }
             if (state().attempt(node, caller.promise().token)) {
                 return false;
             }
@@ -320,11 +326,20 @@ class Sender {
 
     // 仅发送成功时移动 value。
     [[nodiscard]] util::Expected<> try_send(T &&value) const noexcept {
+        if (!senders_) {
+            return util::Unexpected{
+                util::make_error_code(util::Error::ChannelClosed)};
+        }
         return senders_->state->try_now({.send = std::addressof(value)});
     }
 
+    // 仅释放当前发送端，其他副本和已创建的 send 仍可使用。
+    void reset() noexcept {
+        senders_.reset();
+    }
+
     [[nodiscard]] bool is_closed() const noexcept {
-        return senders_->state->is_closed();
+        return !senders_ || senders_->state->is_closed();
     }
 
   private:

@@ -90,7 +90,7 @@ Entry endpoints() {
 Entry lifetimes() {
     auto [tx, values] = channel<int>(2);
     auto pending = tx.send(123);
-    { auto last = std::move(tx); }
+    tx.reset();
     check(!values.is_closed(), "pending send lost sender ownership");
     co_awaits std::move(pending);
     check(values.is_closed() && require(values.try_recv()) == 123 &&
@@ -104,6 +104,26 @@ Entry lifetimes() {
     receiver = channel<std::shared_ptr<int>>(1).second;
     check(weak.expired() && sender.is_closed(),
           "receiver drop kept queued value");
+    co_return {};
+}
+
+Entry reset_sender() {
+    auto [tx, rx] = channel<std::unique_ptr<int>>(1);
+    auto other = tx;
+    tx.reset();
+    tx.reset();
+    check(tx.is_closed() && !other.is_closed() && !rx.is_closed(),
+          "reset affected another endpoint");
+    auto value = std::make_unique<int>(42);
+    failed(tx.try_send(std::move(value)), Error::ChannelClosed);
+    check(value != nullptr, "reset sender consumed rejected value");
+    failed(co_await tx.send(nullptr), Error::ChannelClosed);
+    co_awaits other.send(std::move(value));
+    other.reset();
+    check(rx.is_closed(), "last reset did not close channel");
+    auto item = co_awaits rx.recv();
+    check(item && *item && **item == 42, "reset lost buffered value");
+    check(!(co_awaits rx.recv()), "expected EOF after last reset");
     co_return {};
 }
 
@@ -267,9 +287,9 @@ Entry many_senders(std::size_t capacity) {
     constexpr int producers = 8;
     std::array<int, producers> seen{};
     for (int i = 0; i < producers; ++i) {
-        co_await async::spawn(
-            produce(i + 1 == producers ? std::move(tx) : tx, i, count));
+        co_await async::spawn(produce(tx, i, count));
     }
+    tx.reset();
     while (auto message = co_awaits rx.recv()) {
         const int id = *message / count;
         check(id >= 0 && id < producers && *message % count == seen[id],
@@ -324,6 +344,7 @@ int main() {
 #endif
     run(endpoints());
     run(lifetimes());
+    run(reset_sender());
     run(fifo());
     run(close_waiters(false));
     run(close_waiters(true));
